@@ -467,6 +467,7 @@ fun BroadcastScreen(
                         status = shizukuStatus,
                         isActive = runtime.shizukuTunnelRunning,
                         ifaceName = runtime.shizukuInterfaceName,
+                        statusNote = runtime.credentials.note,
                         onGrantPermission = onRequestShizukuPermission,
                         onOpenShizuku = onOpenShizuku,
                         onOpenHotspotSettings = onOpenHotspotSettings,
@@ -1049,6 +1050,7 @@ private fun ShizukuSetupCard(
     status: ShizukuStatus,
     isActive: Boolean,
     ifaceName: String?,
+    statusNote: String?,
     onGrantPermission: () -> Unit,
     onOpenShizuku: () -> Unit,
     onOpenHotspotSettings: () -> Unit,
@@ -1086,13 +1088,15 @@ private fun ShizukuSetupCard(
             )
 
             Text(
-                text = if (isActive && !ifaceName.isNullOrBlank()) {
-                    "النفق الشفاف يعمل عبر ($ifaceName). كل الأجهزة المتصلة بنقطة الاتصال العادية تستخدم VPN الآن تلقائياً بدون بروكسي."
+                text = if (isActive && !statusNote.isNullOrBlank()) {
+                    statusNote
+                } else if (isActive && !ifaceName.isNullOrBlank()) {
+                    "النفق الشفاف نشط عبر ($ifaceName)."
                 } else {
                     statusText
                 },
                 style = MaterialTheme.typography.bodySmall,
-                color = colorScheme.onSurfaceVariant,
+                color = if (isActive) colorScheme.onSurface else colorScheme.onSurfaceVariant,
             )
 
             Column(
@@ -1104,8 +1108,8 @@ private fun ShizukuSetupCard(
                     .padding(12.dp),
             ) {
                 Text("1. شغّل VPN وافتح Shizuku عبر تصحيح الأخطاء اللاسلكي.", style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurface)
-                Text("2. شغّل نقطة اتصال الهاتف العادية (بأي اسم وكلمة سر تريدها).", style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurface)
-                Text("3. اضغط تشغيل البث — الهاتف الثاني يتصل مباشرة بدون أي بروكسي!", style = MaterialTheme.typography.bodySmall, color = colorScheme.primary)
+                Text("2. اضغط تشغيل البث أولاً (لينشئ النفق ويحوّل مسار النظام).", style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurface)
+                Text("3. أعد تشغيل نقطة الاتصال إن لم تُعَد تلقائياً، ثم اتصل من الهاتف الثاني بدون بروكسي.", style = MaterialTheme.typography.bodySmall, color = colorScheme.primary)
             }
 
             Row(

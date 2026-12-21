@@ -160,21 +160,8 @@ class ShizukuVpnTetherManager(
             invokeSetupTestNetwork(testNetMgr, ifaceName, linkProps, binder)
             stats.log(LogCategory.SYSTEM, "تم تسجيل شبكة الاختبار ($ifaceName) كمنبع إنترنت لنقطة الاتصال")
 
-            // 4. Prefer test networks for Android's native Mobile Hotspot (SoftAP) and verify result code
-            val (tetheringEnabled, tetherDetail) = setPreferTestNetworks(true)
-            val warningMsg: String?
-            val statusNote: String
-            if (!tetheringEnabled) {
-                warningMsg = "تم إنشاء نفق $ifaceName، لكن فشل تحويل مسار نقطة الاتصال عبر Shizuku ($tetherDetail) — لذلك سيخرج الهاتف الثاني بالـ IP الأساسي بدون VPN."
-                statusNote = "تحذير: فشل تحويل نقطة الاتصال ($tetherDetail)"
-                stats.log(LogCategory.ERROR, warningMsg)
-            } else {
-                warningMsg = null
-                statusNote = "النفق $ifaceName نشط ($tetherDetail). أطفئ نقطة الاتصال ثم أعد تشغيلها، وبعدها اتصل من الهاتف الثاني."
-                stats.log(LogCategory.SYSTEM, "تم تحويل مسار نقطة الاتصال عبر نفق VPN ($tetherDetail) — أعد تشغيل نقطة الاتصال")
-            }
-
-            // 5. Write hev-socks5-tunnel YAML config and start native tun2socks engine
+            // 4. Write hev-socks5-tunnel YAML config and start native tun2socks engine first
+            //    so the tunnel is ready before Tethering elects this network as upstream.
             val configFile = writeHevConfig(
                 ifaceName = ifaceName,
                 socksPort = socksPort,
@@ -202,6 +189,44 @@ class ShizukuVpnTetherManager(
             }, "vpn-bridge-shizuku-tun").apply {
                 isDaemon = true
                 start()
+            }
+
+            // 5. Verify Android actually registered ifaceName as a TRANSPORT_TEST network
+            val testNetState = verifyTestNetworkRegistered(ifaceName)
+            stats.log(LogCategory.SYSTEM, "حالة شبكة الاختبار: $testNetState")
+
+            // 6. Prefer test networks for Android's native Mobile Hotspot (SoftAP) and verify result code
+            val (tetheringEnabled, tetherDetail) = setPreferTestNetworks(true)
+            val warningMsg: String?
+            val statusNote: String
+            if (!tetheringEnabled) {
+                warningMsg = "تم إنشاء نفق $ifaceName، لكن رفض النظام تحويل نقطة الاتصال ($tetherDetail) — لذلك سيخرج الهاتف الثاني بالـ IP الأساسي بدون VPN."
+                statusNote = "النفق: $ifaceName ($testNetState)\nتحويل المسار: فشل ($tetherDetail)"
+                stats.log(LogCategory.ERROR, warningMsg)
+            } else {
+                // 7. Automatically restart Wi-Fi Hotspot so UpstreamNetworkMonitor re-elects testtun!
+                val (restarted, restartDetail) = restartWifiHotspotViaShizuku()
+                warningMsg = if (!restarted) {
+                    "تم تفعيل تحويل المسار ($tetherDetail)، لكن لم نتمكن من إعادة تشغيل نقطة الاتصال تلقائياً ($restartDetail) — أطفئ نقطة الاتصال ثم أعد تشغيلها يدوياً."
+                } else {
+                    null
+                }
+                statusNote = buildString {
+                    appendLine("النفق: $ifaceName ($testNetState)")
+                    appendLine("تحويل المسار: $tetherDetail")
+                    append(
+                        if (restarted) {
+                            "نقطة الاتصال: أُعيد تشغيلها تلقائياً ($restartDetail)"
+                        } else {
+                            "نقطة الاتصال: أطفئها وشغّلها يدوياً ($restartDetail)"
+                        }
+                    )
+                }
+                stats.log(
+                    if (restarted) LogCategory.SYSTEM else LogCategory.ERROR,
+                    if (restarted) "تمت إعادة تشغيل نقطة الاتصال تلقائياً ($restartDetail)"
+                    else "تعذرت إعادة تشغيل نقطة الاتصال تلقائياً ($restartDetail) — أعد تشغيلها يدوياً",
+                )
             }
 
             Result.success(
@@ -409,6 +434,168 @@ class ShizukuVpnTetherManager(
                 data.recycle()
                 reply.recycle()
             }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun verifyTestNetworkRegistered(ifaceName: String): String {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            ?: return "CM غير متاح"
+        repeat(4) { attempt ->
+            try {
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (!caps.hasTransport(7)) continue // TRANSPORT_TEST
+                    val lp = cm.getLinkProperties(net)
+                    if (lp?.interfaceName == ifaceName) {
+                        val hasNet = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        val hasVal = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        return "مسجّلة (IN=$hasNet,VAL=$hasVal)"
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            if (attempt < 3) {
+                try {
+                    Thread.sleep(150L)
+                } catch (_: InterruptedException) {
+                }
+            }
+        }
+        return "غير ظاهرة"
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun restartWifiHotspotViaShizuku(): Pair<Boolean, String> {
+        val mgr = tetheringManagerProxy ?: return false to "ITetheringConnector غير مهيّأ"
+        val allMethods = collectAllMethods(mgr.javaClass)
+
+        // 1. Stop Wi-Fi tethering (TETHERING_WIFI = 0)
+        val stopMethod = allMethods.firstOrNull { it.name == "stopTethering" }
+        var stopDetail = "skip"
+        if (stopMethod != null) {
+            stopMethod.isAccessible = true
+            val p = stopMethod.parameterTypes
+            val codeRef = AtomicInteger(Int.MIN_VALUE)
+            val latch = CountDownLatch(1)
+            try {
+                when (p.size) {
+                    2 -> {
+                        val listener = createIntResultListenerProxy(p[1], codeRef, latch)
+                        stopMethod.invoke(mgr, 0, listener)
+                    }
+                    3 -> {
+                        val listener = createIntResultListenerProxy(p[2], codeRef, latch)
+                        stopMethod.invoke(mgr, 0, "com.android.shell", listener)
+                    }
+                    4 -> {
+                        val listener = createIntResultListenerProxy(p[3], codeRef, latch)
+                        stopMethod.invoke(mgr, 0, "com.android.shell", null, listener)
+                    }
+                }
+                val got = latch.await(1_200L, TimeUnit.MILLISECONDS)
+                stopDetail = if (got) "stop=${codeRef.get()}" else "stop=sent"
+            } catch (t: Throwable) {
+                stopDetail = "stopErr=${(t.cause ?: t).javaClass.simpleName}"
+            }
+        }
+
+        try {
+            Thread.sleep(900L)
+        } catch (_: InterruptedException) {
+        }
+
+        // 2. Start Wi-Fi tethering (TETHERING_WIFI = 0) with exempt entitlement check
+        val startMethod = allMethods.firstOrNull { it.name == "startTethering" }
+            ?: return false to "startTethering غير متاحة ($stopDetail)"
+        startMethod.isAccessible = true
+        val sp = startMethod.parameterTypes
+        val requestObj = buildTetheringRequest(sp.firstOrNull())
+            ?: return false to "فشل بناء طلب التثبيت ($stopDetail)"
+
+        return try {
+            val codeRef = AtomicInteger(Int.MIN_VALUE)
+            val latch = CountDownLatch(1)
+            when (sp.size) {
+                2 -> {
+                    val listener = createIntResultListenerProxy(sp[1], codeRef, latch)
+                    startMethod.invoke(mgr, requestObj, listener)
+                }
+                3 -> {
+                    val listener = createIntResultListenerProxy(sp[2], codeRef, latch)
+                    startMethod.invoke(mgr, requestObj, "com.android.shell", listener)
+                }
+                4 -> {
+                    val listener = createIntResultListenerProxy(sp[3], codeRef, latch)
+                    startMethod.invoke(mgr, requestObj, "com.android.shell", null, listener)
+                }
+                else -> return false to "startTethering(${sp.size}p) غير مدعومة"
+            }
+            val got = latch.await(2_000L, TimeUnit.MILLISECONDS)
+            val code = codeRef.get()
+            if (got && code != 0) {
+                false to "$stopDetail, start=$code(${tetherErrorLabel(code)})"
+            } else {
+                true to if (got) "$stopDetail, start=0" else "$stopDetail, start=sent"
+            }
+        } catch (t: Throwable) {
+            val e = t.cause ?: t
+            false to "$stopDetail, startErr=${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun buildTetheringRequest(paramClass: Class<*>?): Any? {
+        if (paramClass == null) return null
+        if (paramClass == Int::class.javaPrimitiveType || paramClass == Int::class.java) return 0
+
+        // Try TetheringManager$TetheringRequest$Builder(TETHERING_WIFI = 0)
+        val builderCandidates = listOf(
+            "${paramClass.name}\$Builder",
+            "android.net.TetheringManager\$TetheringRequest\$Builder",
+            "android.net.connectivity.android.net.TetheringManager\$TetheringRequest\$Builder",
+        )
+        for (builderName in builderCandidates) {
+            val builderClass = loadFrameworkClass(builderName) ?: continue
+            try {
+                val ctor = builderClass.getConstructor(Int::class.javaPrimitiveType)
+                val builder = ctor.newInstance(0)
+                try {
+                    builderClass.getMethod("setExemptFromEntitlementCheck", Boolean::class.javaPrimitiveType)
+                        .invoke(builder, true)
+                } catch (_: Throwable) {
+                }
+                try {
+                    builderClass.getMethod("setShouldShowEntitlementUi", Boolean::class.javaPrimitiveType)
+                        .invoke(builder, false)
+                } catch (_: Throwable) {
+                }
+                val built = builderClass.getMethod("build").invoke(builder)
+                if (built != null && paramClass.isInstance(built)) return built
+                // Unwrap TetheringRequestParcel if connector expects the parcel
+                if (built != null) {
+                    val parcelField = built.javaClass.declaredFields.firstOrNull {
+                        it.name == "mRequestParcel" || paramClass.isAssignableFrom(it.type)
+                    }
+                    if (parcelField != null) {
+                        parcelField.isAccessible = true
+                        val unwrapped = parcelField.get(built)
+                        if (unwrapped != null && paramClass.isInstance(unwrapped)) return unwrapped
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // Direct TetheringRequestParcel fallback
+        return try {
+            val obj = paramClass.getDeclaredConstructor().newInstance()
+            paramClass.fields.firstOrNull { it.name == "tetheringType" }?.setInt(obj, 0)
+            paramClass.fields.firstOrNull { it.name == "exemptFromEntitlementCheck" }?.setBoolean(obj, true)
+            paramClass.fields.firstOrNull { it.name == "showProvisioningUi" }?.setBoolean(obj, false)
+            obj
         } catch (_: Throwable) {
             null
         }
