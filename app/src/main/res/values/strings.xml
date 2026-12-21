@@ -87,6 +87,13 @@
     <string name="settings_auth_enabled_desc">يطلب اسم مستخدم وكلمة مرور من الأجهزة المتصلة</string>
     <string name="settings_auth_username">اسم المستخدم</string>
     <string name="settings_auth_password">كلمة مرور البروكسي</string>
+    <string name="settings_wifi_title">اسم الشبكة وكلمة السر</string>
+    <string name="settings_custom_wifi_enabled">تخصيص اسم وكلمة سر الواي فاي المباشر</string>
+    <string name="settings_custom_wifi_desc">يعمل في وضع واي فاي مباشر على Android 10 فأحدث. نقطة الاتصال المحلية تُولَّد تلقائياً من النظام.</string>
+    <string name="settings_custom_wifi_name">اسم الشبكة (SSID)</string>
+    <string name="settings_custom_wifi_password">كلمة سر الشبكة (8–63 حرفاً)</string>
+    <string name="settings_custom_wifi_preview">سيظهر للهاتف الثاني باسم: %1$s</string>
+    <string name="edit_wifi_button">تعديل</string>
     <string name="settings_dark_theme">الوضع الداكن</string>
     <string name="settings_save">حفظ الإعدادات</string>
     <string name="settings_saved_snackbar">تم حفظ الإعدادات</string>

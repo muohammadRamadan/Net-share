@@ -28,10 +28,14 @@ import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -52,14 +56,18 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.BridgeRuntimeState
 import com.example.model.BridgeStatus
 import com.example.model.ProxyConfig
 import com.example.model.SelfTestResult
+import com.example.model.WifiCredentialHelper
 import com.example.ui.components.CopyableCredentialRow
+import com.example.ui.components.LtrText
 import com.example.ui.components.SectionHeader
+import com.example.ui.theme.MonoValueSmall
 
 @Composable
 fun SettingsScreen(
@@ -82,6 +90,11 @@ fun SettingsScreen(
     var authEnabled by remember { mutableStateOf(config.authEnabled) }
     var authUser by remember { mutableStateOf(config.authUsername) }
     var authPass by remember { mutableStateOf(config.authPassword) }
+    var customWifiEnabled by remember { mutableStateOf(config.customWifiEnabled) }
+    var customWifiName by remember { mutableStateOf(config.customWifiName) }
+    var customWifiPass by remember { mutableStateOf(config.customWifiPassword) }
+    var customWifiPassVisible by remember { mutableStateOf(false) }
+    var wifiValidationError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(config) {
         httpPortText = config.httpPort.toString()
@@ -91,6 +104,9 @@ fun SettingsScreen(
         authEnabled = config.authEnabled
         authUser = config.authUsername
         authPass = config.authPassword
+        customWifiEnabled = config.customWifiEnabled
+        customWifiName = config.customWifiName
+        customWifiPass = config.customWifiPassword
     }
 
     val isActive = runtime.status == BridgeStatus.ACTIVE
@@ -256,6 +272,160 @@ fun SettingsScreen(
                 }
             }
 
+            // Custom Wi-Fi Name & Password Card
+            item {
+                Surface(
+                    color = colorScheme.surface,
+                    shape = MaterialTheme.shapes.large,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(16.dp),
+                    ) {
+                        SectionHeader(
+                            title = stringResource(R.string.settings_wifi_title),
+                            icon = Icons.Rounded.Wifi,
+                        )
+                        SettingToggleRow(
+                            title = stringResource(R.string.settings_custom_wifi_enabled),
+                            description = stringResource(R.string.settings_custom_wifi_desc),
+                            checked = customWifiEnabled,
+                            onCheckedChange = {
+                                customWifiEnabled = it
+                                wifiValidationError = null
+                            },
+                            testTag = "custom_wifi_enabled_switch",
+                        )
+
+                        AnimatedVisibility(visible = customWifiEnabled) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedTextField(
+                                    value = customWifiName,
+                                    onValueChange = {
+                                        customWifiName = it
+                                        wifiValidationError = null
+                                    },
+                                    label = { Text(stringResource(R.string.settings_custom_wifi_name)) },
+                                    placeholder = { Text("MyVPN") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("custom_wifi_name_input"),
+                                )
+                                val previewName = WifiCredentialHelper.normalizeDirectSsid(customWifiName)
+                                if (previewName.isNotEmpty()) {
+                                    Surface(
+                                        color = colorScheme.primaryContainer.copy(alpha = 0.4f),
+                                        shape = MaterialTheme.shapes.small,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = "سيظهر باسم:",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colorScheme.onSurfaceVariant,
+                                            )
+                                            LtrText(
+                                                text = previewName,
+                                                style = MonoValueSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = colorScheme.primary,
+                                            )
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = customWifiPass,
+                                    onValueChange = {
+                                        customWifiPass = it
+                                        wifiValidationError = null
+                                    },
+                                    label = { Text(stringResource(R.string.settings_custom_wifi_password)) },
+                                    visualTransformation = if (customWifiPassVisible) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    trailingIcon = {
+                                        IconButton(onClick = { customWifiPassVisible = !customWifiPassVisible }) {
+                                            Icon(
+                                                imageVector = if (customWifiPassVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = stringResource(
+                                                    if (customWifiPassVisible) R.string.hide_password else R.string.reveal_password
+                                                ),
+                                            )
+                                        }
+                                    },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("custom_wifi_password_input"),
+                                )
+                                if (!wifiValidationError.isNullOrBlank()) {
+                                    Text(
+                                        text = wifiValidationError ?: "",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colorScheme.error,
+                                    )
+                                }
+                                if (isActive) {
+                                    Text(
+                                        text = "أوقف البث ثم أعد تشغيله لتطبيق الاسم وكلمة السر الجديدة.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colorScheme.tertiary,
+                                    )
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                if (customWifiEnabled) {
+                                    val error = WifiCredentialHelper.validate(customWifiName, customWifiPass)
+                                    if (error != null) {
+                                        wifiValidationError = error
+                                        return@Button
+                                    }
+                                }
+                                wifiValidationError = null
+                                val parsedHttp = (httpPortText.toIntOrNull() ?: 8080).coerceIn(1024, 65535)
+                                val parsedSocks = (socksPortText.toIntOrNull() ?: 1080).coerceIn(1024, 65535)
+                                onSaveConfig(
+                                    config.copy(
+                                        httpPort = parsedHttp,
+                                        socksEnabled = socksEnabled,
+                                        socksPort = parsedSocks,
+                                        killSwitchEnabled = killSwitch,
+                                        authEnabled = authEnabled,
+                                        authUsername = authUser.trim(),
+                                        authPassword = authPass,
+                                        customWifiEnabled = customWifiEnabled,
+                                        customWifiName = customWifiName.trim(),
+                                        customWifiPassword = customWifiPass,
+                                    )
+                                )
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("save_wifi_credentials_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Save,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("حفظ اسم الشبكة وكلمة السر")
+                        }
+                    }
+                }
+            }
+
             // Proxy Server Settings Card
             item {
                 Surface(
@@ -361,6 +531,14 @@ fun SettingsScreen(
 
                         Button(
                             onClick = {
+                                if (customWifiEnabled) {
+                                    val error = WifiCredentialHelper.validate(customWifiName, customWifiPass)
+                                    if (error != null) {
+                                        wifiValidationError = error
+                                        return@Button
+                                    }
+                                }
+                                wifiValidationError = null
                                 val parsedHttp = (httpPortText.toIntOrNull() ?: 8080).coerceIn(1024, 65535)
                                 val parsedSocks = (socksPortText.toIntOrNull() ?: 1080).coerceIn(1024, 65535)
                                 onSaveConfig(
@@ -372,6 +550,9 @@ fun SettingsScreen(
                                         authEnabled = authEnabled,
                                         authUsername = authUser.trim(),
                                         authPassword = authPass,
+                                        customWifiEnabled = customWifiEnabled,
+                                        customWifiName = customWifiName.trim(),
+                                        customWifiPassword = customWifiPass,
                                     )
                                 )
                             },

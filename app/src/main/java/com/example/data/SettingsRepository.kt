@@ -26,6 +26,9 @@ class SettingsRepository(private val context: Context) {
         val AUTH_ENABLED = booleanPreferencesKey("auth_enabled")
         val AUTH_USERNAME = stringPreferencesKey("auth_username")
         val AUTH_PASSWORD = stringPreferencesKey("auth_password")
+        val CUSTOM_WIFI_ENABLED = booleanPreferencesKey("custom_wifi_enabled")
+        val CUSTOM_WIFI_NAME = stringPreferencesKey("custom_wifi_name")
+        val CUSTOM_WIFI_PASSWORD = stringPreferencesKey("custom_wifi_password")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
     }
 
@@ -41,6 +44,9 @@ class SettingsRepository(private val context: Context) {
             authEnabled = prefs[Keys.AUTH_ENABLED] ?: false,
             authUsername = prefs[Keys.AUTH_USERNAME] ?: "",
             authPassword = prefs[Keys.AUTH_PASSWORD] ?: "",
+            customWifiEnabled = prefs[Keys.CUSTOM_WIFI_ENABLED] ?: false,
+            customWifiName = prefs[Keys.CUSTOM_WIFI_NAME] ?: "",
+            customWifiPassword = prefs[Keys.CUSTOM_WIFI_PASSWORD] ?: "",
             darkTheme = prefs[Keys.DARK_THEME] ?: true,
         )
     }
@@ -55,6 +61,9 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.AUTH_ENABLED] = config.authEnabled
             prefs[Keys.AUTH_USERNAME] = config.authUsername.trim()
             prefs[Keys.AUTH_PASSWORD] = config.authPassword
+            prefs[Keys.CUSTOM_WIFI_ENABLED] = config.customWifiEnabled
+            prefs[Keys.CUSTOM_WIFI_NAME] = config.customWifiName.trim()
+            prefs[Keys.CUSTOM_WIFI_PASSWORD] = config.customWifiPassword
             prefs[Keys.DARK_THEME] = config.darkTheme
         }
     }

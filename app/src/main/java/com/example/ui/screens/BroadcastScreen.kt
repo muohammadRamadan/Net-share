@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lan
@@ -39,16 +40,21 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -65,6 +71,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
@@ -72,6 +80,7 @@ import com.example.model.BridgeMode
 import com.example.model.BridgeRuntimeState
 import com.example.model.BridgeStatus
 import com.example.model.ProxyConfig
+import com.example.model.WifiCredentialHelper
 import com.example.network.ByteFormat
 import com.example.ui.components.BroadcastOrb
 import com.example.ui.components.CopyableCredentialRow
@@ -90,6 +99,7 @@ fun BroadcastScreen(
     onRequestPermissions: () -> Unit,
     onToggleBroadcast: () -> Unit,
     onSelectMode: (BridgeMode) -> Unit,
+    onSaveCustomWifi: (enabled: Boolean, name: String, password: String) -> Unit,
     onCopy: (label: String, value: String) -> Unit,
     onRefresh: () -> Unit,
     onOpenVpnSettings: () -> Unit,
@@ -101,6 +111,21 @@ fun BroadcastScreen(
     val isActive = runtime.status == BridgeStatus.ACTIVE
     val vpnActive = runtime.vpnInfo.isVpnActive
     var passwordVisible by remember { mutableStateOf(false) }
+    var showEditWifiDialog by remember { mutableStateOf(false) }
+
+    if (showEditWifiDialog) {
+        EditWifiCredentialsDialog(
+            initialEnabled = config.customWifiEnabled,
+            initialName = config.customWifiName,
+            initialPassword = config.customWifiPassword,
+            isBroadcastActive = isActive,
+            onDismiss = { showEditWifiDialog = false },
+            onSave = { enabled, name, password ->
+                onSaveCustomWifi(enabled, name, password)
+                showEditWifiDialog = false
+            },
+        )
+    }
 
     val displayHostIp = runtime.credentials.hostIp
         ?.takeIf { it.isNotBlank() && it != "0.0.0.0" }
@@ -404,34 +429,74 @@ fun BroadcastScreen(
                             title = stringResource(R.string.credentials_title),
                             icon = Icons.Rounded.Key,
                             trailing = {
-                                TextButton(
-                                    onClick = {
-                                        val full = buildString {
-                                            if (!runtime.credentials.ssid.isNullOrBlank()) {
-                                                append("SSID: ${runtime.credentials.ssid}\n")
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(
+                                        onClick = { showEditWifiDialog = true },
+                                        modifier = Modifier.testTag("edit_wifi_credentials_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(stringResource(R.string.edit_wifi_button))
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            val full = buildString {
+                                                if (!runtime.credentials.ssid.isNullOrBlank()) {
+                                                    append("SSID: ${runtime.credentials.ssid}\n")
+                                                }
+                                                if (!runtime.credentials.password.isNullOrBlank()) {
+                                                    append("Password: ${runtime.credentials.password}\n")
+                                                }
+                                                append("Proxy Host: $displayHostIp\n")
+                                                append("HTTP Port: $httpPort\n")
+                                                if (config.socksEnabled) append("SOCKS5 Port: $socksPort\n")
+                                                append("PAC URL: $pacUrl")
                                             }
-                                            if (!runtime.credentials.password.isNullOrBlank()) {
-                                                append("Password: ${runtime.credentials.password}\n")
-                                            }
-                                            append("Proxy Host: $displayHostIp\n")
-                                            append("HTTP Port: $httpPort\n")
-                                            if (config.socksEnabled) append("SOCKS5 Port: $socksPort\n")
-                                            append("PAC URL: $pacUrl")
-                                        }
-                                        onCopy("بيانات البث", full)
-                                    },
-                                    modifier = Modifier.testTag("copy_all_credentials_button"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ContentCopy,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(stringResource(R.string.credentials_copy_all))
+                                            onCopy("بيانات البث", full)
+                                        },
+                                        modifier = Modifier.testTag("copy_all_credentials_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(stringResource(R.string.credentials_copy_all))
+                                    }
                                 }
                             },
                         )
+
+                        if (config.customWifiEnabled && config.customWifiName.isNotBlank() && runtime.credentials.ssid.isNullOrBlank()) {
+                            val previewSsid = WifiCredentialHelper.normalizeDirectSsid(config.customWifiName)
+                            Surface(
+                                color = colorScheme.primaryContainer.copy(alpha = 0.35f),
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = "اسم الشبكة المخصص:",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colorScheme.onSurfaceVariant,
+                                    )
+                                    LtrText(
+                                        text = previewSsid,
+                                        style = MonoValueSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
 
                         if (!runtime.credentials.note.isNullOrBlank()) {
                             Text(
@@ -777,4 +842,143 @@ private fun MetricMiniCard(
             )
         }
     }
+}
+
+@Composable
+private fun EditWifiCredentialsDialog(
+    initialEnabled: Boolean,
+    initialName: String,
+    initialPassword: String,
+    isBroadcastActive: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (enabled: Boolean, name: String, password: String) -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    var enabled by remember { mutableStateOf(initialEnabled) }
+    var name by remember { mutableStateOf(initialName) }
+    var password by remember { mutableStateOf(initialPassword) }
+    var passVisible by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.settings_wifi_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_custom_wifi_enabled),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = {
+                            enabled = it
+                            errorText = null
+                        },
+                    )
+                }
+
+                if (enabled) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = {
+                            name = it
+                            errorText = null
+                        },
+                        label = { Text(stringResource(R.string.settings_custom_wifi_name)) },
+                        placeholder = { Text("MyVPN") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    val preview = WifiCredentialHelper.normalizeDirectSsid(name)
+                    if (preview.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "الاسم الظاهر:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colorScheme.onSurfaceVariant,
+                            )
+                            LtrText(
+                                text = preview,
+                                style = MonoValueSmall.copy(fontWeight = FontWeight.Bold),
+                                color = colorScheme.primary,
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = {
+                            password = it
+                            errorText = null
+                        },
+                        label = { Text(stringResource(R.string.settings_custom_wifi_password)) },
+                        visualTransformation = if (passVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { passVisible = !passVisible }) {
+                                Icon(
+                                    imageVector = if (passVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = stringResource(
+                                        if (passVisible) R.string.hide_password else R.string.reveal_password
+                                    ),
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Text(
+                        text = "سيتم استخدام اسم وكلمة سر تلقائية من النظام.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText ?: "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.error,
+                    )
+                }
+                if (isBroadcastActive) {
+                    Text(
+                        text = "أوقف البث وأعد تشغيله لتطبيق التغييرات.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.tertiary,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (enabled) {
+                        val err = WifiCredentialHelper.validate(name, password)
+                        if (err != null) {
+                            errorText = err
+                            return@Button
+                        }
+                    }
+                    onSave(enabled, name.trim(), password)
+                },
+            ) {
+                Text("حفظ")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("إلغاء")
+            }
+        },
+    )
 }

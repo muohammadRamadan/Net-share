@@ -194,6 +194,20 @@ fun VpnBridgeApp(
                             onRequestPermissions = requestNeededPermissions,
                             onToggleBroadcast = { viewModel.toggleBroadcast() },
                             onSelectMode = { viewModel.selectMode(it) },
+                            onSaveCustomWifi = { enabled, name, password ->
+                                viewModel.saveConfig(
+                                    config.copy(
+                                        customWifiEnabled = enabled,
+                                        customWifiName = name,
+                                        customWifiPassword = password,
+                                    )
+                                )
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        context.getString(R.string.settings_saved_snackbar)
+                                    )
+                                }
+                            },
                             onCopy = showCopied,
                             onRefresh = { viewModel.refreshNetworkInfo() },
                             onOpenVpnSettings = { viewModel.openVpnSettings() },

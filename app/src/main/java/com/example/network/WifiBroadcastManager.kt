@@ -3,6 +3,7 @@ package com.example.network
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.wifi.WifiManager
+import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
@@ -11,6 +12,7 @@ import android.os.Looper
 import com.example.model.BridgeMode
 import com.example.model.HotspotCredentials
 import com.example.model.LogCategory
+import com.example.model.WifiCredentialHelper
 
 class WifiBroadcastManager(
     context: Context,
@@ -27,11 +29,16 @@ class WifiBroadcastManager(
     private var localOnlyHotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var activeMode: BridgeMode? = null
 
-    fun start(mode: BridgeMode) {
+    fun start(
+        mode: BridgeMode,
+        customWifiEnabled: Boolean = false,
+        customWifiName: String = "",
+        customWifiPassword: String = "",
+    ) {
         stop()
         activeMode = mode
         when (mode) {
-            BridgeMode.WIFI_DIRECT -> startWifiDirect()
+            BridgeMode.WIFI_DIRECT -> startWifiDirect(customWifiEnabled, customWifiName, customWifiPassword)
             BridgeMode.LOCAL_HOTSPOT -> startLocalOnlyHotspot()
             BridgeMode.EXISTING_WIFI -> startExistingWifiMode()
         }
@@ -47,7 +54,11 @@ class WifiBroadcastManager(
     }
 
     @SuppressLint("MissingPermission")
-    private fun startWifiDirect() {
+    private fun startWifiDirect(
+        customWifiEnabled: Boolean,
+        customWifiName: String,
+        customWifiPassword: String,
+    ) {
         val manager = wifiP2pManager
         if (manager == null) {
             onError("الجهاز لا يدعم ميزة الواي فاي المباشر (Wi-Fi Direct)")
@@ -66,12 +77,12 @@ class WifiBroadcastManager(
 
             manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    createP2pGroup(manager, channel)
+                    createP2pGroup(manager, channel, customWifiEnabled, customWifiName, customWifiPassword)
                 }
 
                 override fun onFailure(reason: Int) {
                     // Proceeding directly is normal if no group existed
-                    createP2pGroup(manager, channel)
+                    createP2pGroup(manager, channel, customWifiEnabled, customWifiName, customWifiPassword)
                 }
             })
         } catch (se: SecurityException) {
@@ -86,34 +97,65 @@ class WifiBroadcastManager(
     }
 
     @SuppressLint("MissingPermission")
-    private fun createP2pGroup(manager: WifiP2pManager, channel: WifiP2pManager.Channel) {
-        try {
-            manager.createGroup(channel, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    stats.log(LogCategory.SYSTEM, "تم إنشاء شبكة Wi-Fi Direct بنجاح")
-                    pollP2pGroupInfo(manager, channel, attemptsLeft = 6)
-                }
+    private fun createP2pGroup(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel,
+        customWifiEnabled: Boolean,
+        customWifiName: String,
+        customWifiPassword: String,
+    ) {
+        val listener = object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                stats.log(LogCategory.SYSTEM, "تم إنشاء شبكة Wi-Fi Direct بنجاح")
+                pollP2pGroupInfo(manager, channel, attemptsLeft = 6)
+            }
 
-                override fun onFailure(reason: Int) {
-                    val reasonText = when (reason) {
-                        WifiP2pManager.P2P_UNSUPPORTED -> "غير مدعوم على هذا الجهاز"
-                        WifiP2pManager.BUSY -> "الشبكة مشغولة، حاول مجدداً أو استخدم نقطة اتصال الهاتف"
-                        else -> "رمز الخطأ $reason — تأكد من تفعيل الواي فاي"
-                    }
-                    stats.log(LogCategory.ERROR, "فشل إنشاء Wi-Fi Direct ($reasonText)")
-                    // Still keep proxy running over existing IP so user isn't blocked
-                    val fallbackIp = vpnMonitor.findLocalShareInterface(preferP2p = true)?.second
-                    onCredentialsChanged(
-                        HotspotCredentials(
-                            ssid = null,
-                            password = null,
-                            hostIp = fallbackIp ?: "192.168.49.1",
-                            note = "تعذّر إنشاء Wi-Fi Direct ($reasonText). يمكنك استخدام نقطة الاتصال العادية أو الشبكة الحالية."
-                        )
-                    )
-                    onError("تعذّر إنشاء Wi-Fi Direct: $reasonText")
+            override fun onFailure(reason: Int) {
+                val reasonText = when (reason) {
+                    WifiP2pManager.P2P_UNSUPPORTED -> "غير مدعوم على هذا الجهاز"
+                    WifiP2pManager.BUSY -> "الشبكة مشغولة، حاول مجدداً أو استخدم نقطة اتصال الهاتف"
+                    else -> "رمز الخطأ $reason — تأكد من تفعيل الواي فاي"
                 }
-            })
+                stats.log(LogCategory.ERROR, "فشل إنشاء Wi-Fi Direct ($reasonText)")
+                val fallbackIp = vpnMonitor.findLocalShareInterface(preferP2p = true)?.second
+                onCredentialsChanged(
+                    HotspotCredentials(
+                        ssid = null,
+                        password = null,
+                        hostIp = fallbackIp ?: "192.168.49.1",
+                        note = "تعذّر إنشاء Wi-Fi Direct ($reasonText). يمكنك استخدام نقطة الاتصال العادية أو الشبكة الحالية."
+                    )
+                )
+                onError("تعذّر إنشاء Wi-Fi Direct: $reasonText")
+            }
+        }
+
+        try {
+            val useCustom = customWifiEnabled &&
+                customWifiName.isNotBlank() &&
+                WifiCredentialHelper.isValidPassphrase(customWifiPassword)
+
+            if (useCustom && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val normalizedSsid = WifiCredentialHelper.normalizeDirectSsid(customWifiName)
+                try {
+                    val p2pConfig = WifiP2pConfig.Builder()
+                        .setNetworkName(normalizedSsid)
+                        .setPassphrase(customWifiPassword)
+                        .enablePersistentMode(false)
+                        .build()
+                    stats.log(LogCategory.SYSTEM, "جارٍ إنشاء Wi-Fi Direct باسم مخصص: $normalizedSsid")
+                    manager.createGroup(channel, p2pConfig, listener)
+                    return
+                } catch (iae: IllegalArgumentException) {
+                    val err = "تنسيق الاسم أو كلمة المرور غير مقبول من النظام، سيتم استخدام بيانات تلقائية."
+                    stats.log(LogCategory.ERROR, "$err (${iae.message})")
+                    onError(err)
+                }
+            } else if (useCustom && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                stats.log(LogCategory.SYSTEM, "تخصيص اسم Wi-Fi Direct يتطلب Android 10 فأحدث — سيتم استخدام اسم تلقائي")
+            }
+
+            manager.createGroup(channel, listener)
         } catch (se: SecurityException) {
             onError("يرجى منح إذن الأجهزة القريبة (Wi-Fi)")
         }

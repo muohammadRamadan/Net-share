@@ -91,6 +91,9 @@ class VpnBridgeService : Service() {
                     authEnabled = intent.getBooleanExtra(EXTRA_AUTH_ENABLED, false),
                     authUsername = intent.getStringExtra(EXTRA_AUTH_USERNAME) ?: "",
                     authPassword = intent.getStringExtra(EXTRA_AUTH_PASSWORD) ?: "",
+                    customWifiEnabled = intent.getBooleanExtra(EXTRA_CUSTOM_WIFI_ENABLED, false),
+                    customWifiName = intent.getStringExtra(EXTRA_CUSTOM_WIFI_NAME) ?: "",
+                    customWifiPassword = intent.getStringExtra(EXTRA_CUSTOM_WIFI_PASSWORD) ?: "",
                 )
                 startForegroundSafe(buildNotification("جارٍ تشغيل جسر VPN…"))
                 startBroadcast(config)
@@ -196,7 +199,12 @@ class VpnBridgeService : Service() {
             )
         }
 
-        wifiBroadcaster?.start(config.mode)
+        wifiBroadcaster?.start(
+            mode = config.mode,
+            customWifiEnabled = config.customWifiEnabled,
+            customWifiName = config.customWifiName,
+            customWifiPassword = config.customWifiPassword,
+        )
         startTelemetryLoop()
         updateNotification()
     }
@@ -401,6 +409,9 @@ class VpnBridgeService : Service() {
         private const val EXTRA_AUTH_ENABLED = "extra_auth_enabled"
         private const val EXTRA_AUTH_USERNAME = "extra_auth_username"
         private const val EXTRA_AUTH_PASSWORD = "extra_auth_password"
+        private const val EXTRA_CUSTOM_WIFI_ENABLED = "extra_custom_wifi_enabled"
+        private const val EXTRA_CUSTOM_WIFI_NAME = "extra_custom_wifi_name"
+        private const val EXTRA_CUSTOM_WIFI_PASSWORD = "extra_custom_wifi_password"
 
         fun startService(context: Context, config: ProxyConfig) {
             val intent = Intent(context, VpnBridgeService::class.java).apply {
@@ -413,6 +424,9 @@ class VpnBridgeService : Service() {
                 putExtra(EXTRA_AUTH_ENABLED, config.authEnabled)
                 putExtra(EXTRA_AUTH_USERNAME, config.authUsername)
                 putExtra(EXTRA_AUTH_PASSWORD, config.authPassword)
+                putExtra(EXTRA_CUSTOM_WIFI_ENABLED, config.customWifiEnabled)
+                putExtra(EXTRA_CUSTOM_WIFI_NAME, config.customWifiName)
+                putExtra(EXTRA_CUSTOM_WIFI_PASSWORD, config.customWifiPassword)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
