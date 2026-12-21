@@ -42,6 +42,7 @@ credentials = "1.5.0"
 googleid = "1.1.1"
 shizuku = "13.1.5"
 hevtunnel = "1.0.1"
+hiddenapibypass = "6.2"
 
 
 [libraries]
@@ -99,6 +100,7 @@ googleid = { group = "com.google.android.libraries.identity.googleid", name = "g
 shizuku-api = { group = "dev.rikka.shizuku", name = "api", version.ref = "shizuku" }
 shizuku-provider = { group = "dev.rikka.shizuku", name = "provider", version.ref = "shizuku" }
 hevtunnel = { group = "com.zaneschepke", name = "hevtunnel", version.ref = "hevtunnel" }
+hiddenapibypass = { group = "org.lsposed.hiddenapibypass", name = "hiddenapibypass", version.ref = "hiddenapibypass" }
 
 
 [plugins]

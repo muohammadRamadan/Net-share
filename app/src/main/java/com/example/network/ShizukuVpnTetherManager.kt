@@ -8,26 +8,26 @@ import android.net.RouteInfo
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import com.example.model.LogCategory
+import dalvik.system.PathClassLoader
 import org.amnezia.awg.hevtunnel.TProxyService
+import org.lsposed.hiddenapibypass.HiddenApiBypass
 import rikka.shizuku.ShizukuBinderWrapper
 import rikka.shizuku.SystemServiceHelper
 import java.io.File
+import java.lang.reflect.Proxy
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Rootless transparent VPN hotspot bridge powered by Shizuku (Android 11+).
+ * Rootless transparent VPN hotspot bridge powered by Shizuku (Android 11–16+).
  *
- * Flow:
- * 1. Wraps Android's `test_network` and `tethering` binders via ShizukuBinderWrapper (shell uid=2000).
- * 2. Calls ITestNetworkManager.createTunInterface() + setupTestNetwork() to create a virtual upstream TUN.
- * 3. Calls ITetheringManager.setPreferTestNetworks(true) so Android's native Mobile Hotspot routes
- *    ALL client devices (phones, iPhones, PCs, TVs) straight into this TUN — zero proxy config!
- * 4. Starts hev-socks5-tunnel (TProxyService) reading raw IP packets from the TUN fd and forwarding
- *    TCP + UDP/DNS through our local SOCKS5 proxy, which sends traffic out the phone's active VPN (tun0).
+ * Uses HiddenApiBypass + Android's Connectivity APEX framework classloader (or raw
+ * binder descriptors) so ITestNetworkManager / IConnectivityManager / ITetheringConnector
+ * resolve cleanly on Android 12–16 (including Samsung One UI, Pixel, Xiaomi, etc.).
  */
 class ShizukuVpnTetherManager(
     context: Context,
@@ -43,6 +43,7 @@ class ShizukuVpnTetherManager(
     private var activeInterfaceName: String? = null
     private var tunnelThread: Thread? = null
     private var preferTestNetworksSet = false
+    private var apexClassLoader: ClassLoader? = null
 
     val isRunning: Boolean
         get() = running.get()
@@ -73,13 +74,21 @@ class ShizukuVpnTetherManager(
         }
 
         return try {
-            // 1. Obtain wrapped system service binders via Shizuku
+            ensureHiddenApisExempted()
+
+            // 1. Obtain wrapped ITestNetworkManager binder via Shizuku
             val testNetBinderRaw = findTestNetworkBinder()
                 ?: return Result.failure(
-                    IllegalStateException("تعذّر الوصول لخدمة الشبكة الاختبارية (test_network) على هذا الهاتف.")
+                    IllegalStateException("تعذّر الوصول لخدمة الشبكة الاختبارية (test_network) عبر Shizuku على هذا الجهاز.")
                 )
             val testNetBinder = ShizukuBinderWrapper(testNetBinderRaw)
-            val testNetStub = Class.forName("android.net.ITestNetworkManager\$Stub")
+            val testNetDesc = safeInterfaceDescriptor(testNetBinderRaw) ?: "android.net.ITestNetworkManager"
+            val testNetStub = loadFrameworkClass("${testNetDesc}\$Stub")
+                ?: loadFrameworkClass("android.net.ITestNetworkManager\$Stub")
+                ?: return Result.failure(
+                    IllegalStateException("تعذّر تحميل واجهة $testNetDesc من ملفات النظام.")
+                )
+
             val testNetMgr = testNetStub.getMethod("asInterface", IBinder::class.java)
                 .invoke(null, testNetBinder)
                 ?: return Result.failure(IllegalStateException("فشل تهيئة ITestNetworkManager عبر Shizuku."))
@@ -132,11 +141,11 @@ class ShizukuVpnTetherManager(
             stats.log(LogCategory.SYSTEM, "تم تسجيل شبكة الاختبار كمنبع إنترنت لنقطة الاتصال")
 
             // 4. Prefer test networks for Android's native Mobile Hotspot (SoftAP)
-            val tetheringEnabled = enablePreferTestNetworks()
+            val tetheringEnabled = setPreferTestNetworks(true)
             if (!tetheringEnabled) {
                 stats.log(
                     LogCategory.ERROR,
-                    "تنبيه: تعذّر استدعاء setPreferTestNetworks على هذا الجهاز — قد تحتاج بعض الأنظمة لتفعيل نقطة الاتصال يدوياً."
+                    "تنبيه: تعذّر تفعيل setPreferTestNetworks تلقائياً — أعد تشغيل نقطة الاتصال وجرّب مجدداً."
                 )
             } else {
                 stats.log(LogCategory.SYSTEM, "تم تحويل مسار نقطة الاتصال تلقائياً عبر نفق VPN (بدون بروكسي!)")
@@ -172,35 +181,26 @@ class ShizukuVpnTetherManager(
             Result.success(ifaceName)
         } catch (t: Throwable) {
             val unwrapped = t.cause ?: t
-            stats.log(LogCategory.ERROR, "فشل تشغيل وضع Shizuku: ${unwrapped.message}")
+            val rawMsg = unwrapped.message ?: unwrapped.javaClass.simpleName
+            stats.log(LogCategory.ERROR, "فشل تشغيل وضع Shizuku: $rawMsg")
             stop()
-            Result.failure(
-                IllegalStateException(
-                    "فشل تفعيل البث الشفاف عبر Shizuku: ${unwrapped.message ?: unwrapped.javaClass.simpleName}"
-                )
-            )
+            val conciseMsg = if (rawMsg.length > 180) rawMsg.take(180) + "…" else rawMsg
+            Result.failure(IllegalStateException("فشل تفعيل البث الشفاف عبر Shizuku: $conciseMsg"))
         }
     }
 
     fun stop() {
         running.set(false)
 
-        // 1. Restore normal tethering upstream first so the device's hotspot never stays stuck
         if (preferTestNetworksSet) {
             try {
-                tetheringManagerProxy?.let { mgr ->
-                    val method = mgr.javaClass.methods.firstOrNull {
-                        it.name == "setPreferTestNetworks" && it.parameterTypes.size == 1
-                    }
-                    method?.invoke(mgr, false)
-                }
+                setPreferTestNetworks(false)
                 stats.log(LogCategory.SYSTEM, "تمت إعادة توجيه نقطة الاتصال إلى الوضع الطبيعي")
             } catch (_: Throwable) {
             }
             preferTestNetworksSet = false
         }
 
-        // 2. Stop hev-socks5-tunnel native engine
         try {
             TProxyService.TProxyStopService()
         } catch (_: Throwable) {
@@ -212,7 +212,6 @@ class ShizukuVpnTetherManager(
         }
         tunnelThread = null
 
-        // 3. Teardown virtual test network
         val mgr = testNetworkManagerProxy
         val binder = serviceBinder
         if (mgr != null && binder != null) {
@@ -232,7 +231,6 @@ class ShizukuVpnTetherManager(
             }
         }
 
-        // 4. Close TUN fd
         try {
             tunPfd?.close()
         } catch (_: Exception) {
@@ -244,43 +242,161 @@ class ShizukuVpnTetherManager(
         activeInterfaceName = null
     }
 
-    @SuppressLint("PrivateApi")
-    private fun findTestNetworkBinder(): IBinder? {
-        // Direct service name varies slightly between Android versions / OEMs
-        val direct = SystemServiceHelper.getSystemService("test_network")
-        if (direct != null) return direct
+    private fun ensureHiddenApisExempted() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                HiddenApiBypass.addHiddenApiExemptions("")
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
-        // Fallback: ask ConnectivityManager's service binder for getTestNetworkManager()
-        val connRaw = SystemServiceHelper.getSystemService(Context.CONNECTIVITY_SERVICE) ?: return null
+    private fun getApexClassLoader(): ClassLoader? {
+        apexClassLoader?.let { return it }
+        val candidates = listOf(
+            "/apex/com.android.tethering/javalib/framework-connectivity-t.jar",
+            "/apex/com.android.tethering/javalib/framework-connectivity.jar",
+            "/apex/com.android.tethering/javalib/framework-tethering.jar",
+            "/apex/com.android.tethering/javalib/service-connectivity.jar",
+            "/system/framework/framework.jar",
+        ).filter { File(it).exists() }
+
+        if (candidates.isEmpty()) return null
         return try {
-            val connWrapped = ShizukuBinderWrapper(connRaw)
-            val iConnStub = Class.forName("android.net.IConnectivityManager\$Stub")
-            val iConn = iConnStub.getMethod("asInterface", IBinder::class.java).invoke(null, connWrapped)
-                ?: return null
-            val getter = iConn.javaClass.methods.firstOrNull {
-                it.name == "startOrGetTestNetworkService" && it.parameterTypes.isEmpty()
-            } ?: return null
-            getter.invoke(iConn) as? IBinder
+            val dexPath = candidates.joinToString(File.pathSeparator)
+            PathClassLoader(dexPath, ClassLoader.getSystemClassLoader()).also {
+                apexClassLoader = it
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun loadFrameworkClass(className: String): Class<*>? {
+        val loaders = listOfNotNull(
+            this::class.java.classLoader,
+            ClassLoader.getSystemClassLoader(),
+            getApexClassLoader(),
+        )
+        for (loader in loaders) {
+            try {
+                return Class.forName(className, false, loader)
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    private fun safeInterfaceDescriptor(binder: IBinder): String? {
+        return try {
+            binder.interfaceDescriptor?.takeIf { it.isNotBlank() }
         } catch (_: Throwable) {
             null
         }
     }
 
     @SuppressLint("PrivateApi")
-    private fun enablePreferTestNetworks(): Boolean {
-        return try {
-            val rawTether = SystemServiceHelper.getSystemService("tethering") ?: return false
-            val wrapped = ShizukuBinderWrapper(rawTether)
-            val stub = Class.forName("android.net.ITetheringManager\$Stub")
-            val tetherMgr = stub.getMethod("asInterface", IBinder::class.java).invoke(null, wrapped)
-                ?: return false
-            tetheringManagerProxy = tetherMgr
+    private fun findTestNetworkBinder(): IBinder? {
+        // 1. Direct system service name (Android 11–13 & some ROMs)
+        try {
+            val direct = SystemServiceHelper.getSystemService("test_network")
+            if (direct != null) return direct
+        } catch (_: Throwable) {
+        }
 
-            val method = tetherMgr.javaClass.methods.firstOrNull {
-                it.name == "setPreferTestNetworks" && it.parameterTypes.size == 1
+        // 2. Through ConnectivityManager (standard on Android 12–16 Mainline Connectivity APEX)
+        val connRaw = try {
+            SystemServiceHelper.getSystemService(Context.CONNECTIVITY_SERVICE)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+
+        val connWrapped = ShizukuBinderWrapper(connRaw)
+
+        // Try reflection via loaded IConnectivityManager$Stub
+        try {
+            val connDesc = safeInterfaceDescriptor(connRaw) ?: "android.net.IConnectivityManager"
+            val iConnStub = loadFrameworkClass("${connDesc}\$Stub")
+                ?: loadFrameworkClass("android.net.IConnectivityManager\$Stub")
+            if (iConnStub != null) {
+                val iConn = iConnStub.getMethod("asInterface", IBinder::class.java).invoke(null, connWrapped)
+                if (iConn != null) {
+                    val getter = iConn.javaClass.methods.firstOrNull {
+                        (it.name == "startOrGetTestNetworkService" || it.name == "getTestNetworkService") &&
+                            it.parameterTypes.isEmpty()
+                    }
+                    if (getter != null) {
+                        val result = getter.invoke(iConn) as? IBinder
+                        if (result != null) return result
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            stats.log(LogCategory.ERROR, "تنبيه IConnectivityManager: ${(t.cause ?: t).message}")
+        }
+
+        // 3. Fallback: resolve transaction code from Stub static field if present
+        return try {
+            val connDesc = safeInterfaceDescriptor(connRaw) ?: "android.net.IConnectivityManager"
+            val iConnStub = loadFrameworkClass("${connDesc}\$Stub") ?: return null
+            val field = iConnStub.declaredFields.firstOrNull {
+                it.name == "TRANSACTION_startOrGetTestNetworkService"
+            } ?: return null
+            field.isAccessible = true
+            val code = field.getInt(null)
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(connDesc)
+                connWrapped.transact(code, data, reply, 0)
+                reply.readException()
+                reply.readStrongBinder()
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun setPreferTestNetworks(prefer: Boolean): Boolean {
+        val mgr = tetheringManagerProxy ?: run {
+            val rawTether = try {
+                SystemServiceHelper.getSystemService("tethering")
+            } catch (_: Throwable) {
+                null
             } ?: return false
-            method.invoke(tetherMgr, true)
-            preferTestNetworksSet = true
+            val wrapped = ShizukuBinderWrapper(rawTether)
+            val desc = safeInterfaceDescriptor(rawTether) ?: "android.net.ITetheringConnector"
+            val stub = loadFrameworkClass("${desc}\$Stub")
+                ?: loadFrameworkClass("android.net.ITetheringConnector\$Stub")
+                ?: loadFrameworkClass("android.net.ITetheringManager\$Stub")
+                ?: return false
+            val created = stub.getMethod("asInterface", IBinder::class.java).invoke(null, wrapped)
+                ?: return false
+            tetheringManagerProxy = created
+            created
+        }
+
+        return try {
+            val method = mgr.javaClass.methods.firstOrNull { it.name == "setPreferTestNetworks" }
+                ?: return false
+            val params = method.parameterTypes
+            when (params.size) {
+                1 -> method.invoke(mgr, prefer)
+                2 -> {
+                    val listener = createIntResultListenerProxy(params[1])
+                    method.invoke(mgr, prefer, listener)
+                }
+                3 -> {
+                    val listener = createIntResultListenerProxy(params[2])
+                    method.invoke(mgr, prefer, "com.android.shell", listener)
+                }
+                else -> return false
+            }
+            if (prefer) preferTestNetworksSet = true
             true
         } catch (t: Throwable) {
             stats.log(LogCategory.ERROR, "تعذّر تفعيل setPreferTestNetworks: ${(t.cause ?: t).message}")
@@ -288,22 +404,48 @@ class ShizukuVpnTetherManager(
         }
     }
 
+    private fun createIntResultListenerProxy(listenerClass: Class<*>): Any? {
+        return try {
+            if (listenerClass.isInterface) {
+                val callbackBinder = Binder()
+                Proxy.newProxyInstance(
+                    listenerClass.classLoader,
+                    arrayOf(listenerClass),
+                ) { proxy, method, args ->
+                    when (method.name) {
+                        "asBinder" -> callbackBinder
+                        "toString" -> "IIntResultListenerProxy"
+                        "hashCode" -> System.identityHashCode(proxy)
+                        "equals" -> args != null && args.isNotEmpty() && proxy === args[0]
+                        else -> null
+                    }
+                }
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun invokeCreateTunInterface(mgr: Any, linkAddress: LinkAddress): Any? {
         val methods = mgr.javaClass.methods.filter { it.name == "createTunInterface" }
+        var lastError: Throwable? = null
         for (m in methods) {
             val params = m.parameterTypes
             if (params.size == 1) {
-                return try {
-                    when {
+                try {
+                    return when {
                         params[0].isArray -> m.invoke(mgr, arrayOf(linkAddress))
                         List::class.java.isAssignableFrom(params[0]) -> m.invoke(mgr, listOf(linkAddress))
                         else -> continue
                     }
-                } catch (_: Throwable) {
-                    null
+                } catch (t: Throwable) {
+                    lastError = t.cause ?: t
                 }
             }
         }
+        if (lastError != null) throw lastError
         return null
     }
 
@@ -314,7 +456,6 @@ class ShizukuVpnTetherManager(
         binder: IBinder,
     ) {
         val methods = mgr.javaClass.methods.filter { it.name == "setupTestNetwork" }
-        // Prefer (LinkProperties, boolean isMetered, IBinder) on Android 12+
         for (m in methods) {
             val p = m.parameterTypes
             if (p.size == 3 && p[0] == LinkProperties::class.java && p[1] == Boolean::class.javaPrimitiveType) {
@@ -322,7 +463,6 @@ class ShizukuVpnTetherManager(
                 return
             }
         }
-        // Fallback: (String iface, IBinder) or (String iface, boolean, int[], IBinder)
         for (m in methods) {
             val p = m.parameterTypes
             when {
@@ -336,7 +476,6 @@ class ShizukuVpnTetherManager(
                 }
             }
         }
-        // Last resort: LinkProperties + IBinder
         for (m in methods) {
             val p = m.parameterTypes
             if (p.size == 2 && p[0] == LinkProperties::class.java) {
@@ -344,6 +483,7 @@ class ShizukuVpnTetherManager(
                 return
             }
         }
+        throw IllegalStateException("لم يتم العثور على دالة setupTestNetwork متوافقة على هذا الإصدار.")
     }
 
     private fun createLinkAddress(address: InetAddress, prefixLen: Int): LinkAddress {
@@ -377,7 +517,8 @@ class ShizukuVpnTetherManager(
 
     @SuppressLint("PrivateApi")
     private fun createDefaultRoute(gateway: InetAddress): RouteInfo {
-        val ipPrefixClass = Class.forName("android.net.IpPrefix")
+        val ipPrefixClass = loadFrameworkClass("android.net.IpPrefix")
+            ?: Class.forName("android.net.IpPrefix")
         val prefixCtor = ipPrefixClass.getConstructor(InetAddress::class.java, Int::class.javaPrimitiveType)
         val anyV4Prefix = prefixCtor.newInstance(InetAddress.getByName("0.0.0.0"), 0)
         val routeCtor = RouteInfo::class.java.getConstructor(
