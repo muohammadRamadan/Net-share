@@ -97,14 +97,13 @@ class ShizukuVpnTetherManager(
             // 2. Create virtual TUN interface (10.111.222.1/24)
             val ipv4Addr = InetAddress.getByName(TUN_IPV4)
             val linkAddress = createLinkAddress(ipv4Addr, TUN_PREFIX_LEN)
-            val testNetInterface = invokeCreateTunInterface(testNetMgr, linkAddress)
-                ?: return Result.failure(IllegalStateException("تعذّر إنشاء واجهة TUN عبر Shizuku."))
-
-            val ifaceName = testNetInterface.javaClass.getMethod("getInterfaceName")
-                .invoke(testNetInterface) as? String ?: "testtun0"
-            val pfd = testNetInterface.javaClass.getMethod("getFileDescriptor")
-                .invoke(testNetInterface) as? ParcelFileDescriptor
-                ?: return Result.failure(IllegalStateException("لم يُرجِع النظام مقبض ملف TUN."))
+            val (ifaceName, pfd) = createTunInterfaceCompat(
+                mgr = testNetMgr,
+                stubClass = testNetStub,
+                wrappedBinder = testNetBinder,
+                descriptor = testNetDesc,
+                linkAddress = linkAddress,
+            )
 
             activeInterfaceName = ifaceName
             tunPfd = pfd
@@ -184,7 +183,7 @@ class ShizukuVpnTetherManager(
             val rawMsg = unwrapped.message ?: unwrapped.javaClass.simpleName
             stats.log(LogCategory.ERROR, "فشل تشغيل وضع Shizuku: $rawMsg")
             stop()
-            val conciseMsg = if (rawMsg.length > 180) rawMsg.take(180) + "…" else rawMsg
+            val conciseMsg = if (rawMsg.length > 220) rawMsg.take(220) + "…" else rawMsg
             Result.failure(IllegalStateException("فشل تفعيل البث الشفاف عبر Shizuku: $conciseMsg"))
         }
     }
@@ -216,15 +215,17 @@ class ShizukuVpnTetherManager(
         val binder = serviceBinder
         if (mgr != null && binder != null) {
             try {
-                val teardown = mgr.javaClass.methods.firstOrNull {
+                val teardown = collectAllMethods(mgr.javaClass).firstOrNull {
                     it.name == "teardownTestNetwork" && it.parameterTypes.size == 1
                 }
+                teardown?.isAccessible = true
                 teardown?.invoke(mgr, activeInterfaceName ?: binder)
             } catch (_: Throwable) {
                 try {
-                    val teardown = mgr.javaClass.methods.firstOrNull {
+                    val teardown = collectAllMethods(mgr.javaClass).firstOrNull {
                         it.name == "teardownTestNetwork" && it.parameterTypes.size == 1
                     }
+                    teardown?.isAccessible = true
                     teardown?.invoke(mgr, binder)
                 } catch (_: Throwable) {
                 }
@@ -381,8 +382,9 @@ class ShizukuVpnTetherManager(
         }
 
         return try {
-            val method = mgr.javaClass.methods.firstOrNull { it.name == "setPreferTestNetworks" }
+            val method = collectAllMethods(mgr.javaClass).firstOrNull { it.name == "setPreferTestNetworks" }
                 ?: return false
+            method.isAccessible = true
             val params = method.parameterTypes
             when (params.size) {
                 1 -> method.invoke(mgr, prefer)
@@ -428,25 +430,209 @@ class ShizukuVpnTetherManager(
         }
     }
 
-    private fun invokeCreateTunInterface(mgr: Any, linkAddress: LinkAddress): Any? {
-        val methods = mgr.javaClass.methods.filter { it.name == "createTunInterface" }
-        var lastError: Throwable? = null
-        for (m in methods) {
-            val params = m.parameterTypes
-            if (params.size == 1) {
+    private fun collectAllMethods(clazz: Class<*>): List<java.lang.reflect.Method> {
+        val result = LinkedHashMap<String, java.lang.reflect.Method>()
+        fun addMethod(m: java.lang.reflect.Method) {
+            val sig = "${m.name}(${m.parameterTypes.joinToString(",") { it.name }})"
+            result.putIfAbsent(sig, m)
+        }
+        try {
+            clazz.methods.forEach(::addMethod)
+        } catch (_: Throwable) {
+        }
+        try {
+            clazz.declaredMethods.forEach(::addMethod)
+        } catch (_: Throwable) {
+        }
+        try {
+            clazz.interfaces.forEach { iface ->
                 try {
-                    return when {
-                        params[0].isArray -> m.invoke(mgr, arrayOf(linkAddress))
-                        List::class.java.isAssignableFrom(params[0]) -> m.invoke(mgr, listOf(linkAddress))
-                        else -> continue
-                    }
-                } catch (t: Throwable) {
-                    lastError = t.cause ?: t
+                    iface.methods.forEach(::addMethod)
+                } catch (_: Throwable) {
+                }
+                try {
+                    iface.declaredMethods.forEach(::addMethod)
+                } catch (_: Throwable) {
                 }
             }
+        } catch (_: Throwable) {
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                HiddenApiBypass.getDeclaredMethods(clazz).forEach { member ->
+                    if (member is java.lang.reflect.Method) addMethod(member)
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                clazz.interfaces.forEach { iface ->
+                    HiddenApiBypass.getDeclaredMethods(iface).forEach { member ->
+                        if (member is java.lang.reflect.Method) addMethod(member)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return result.values.toList()
+    }
+
+    private fun createTunInterfaceCompat(
+        mgr: Any,
+        stubClass: Class<*>,
+        wrappedBinder: IBinder,
+        descriptor: String,
+        linkAddress: LinkAddress,
+    ): Pair<String, ParcelFileDescriptor> {
+        val allMethods = collectAllMethods(mgr.javaClass)
+        val createMethods = allMethods.filter { it.name == "createTunInterface" }
+        var lastError: Throwable? = null
+        var invokedReturnedNull = false
+
+        for (m in createMethods) {
+            m.isAccessible = true
+            val p = m.parameterTypes
+            val args: Array<Any?> = when {
+                p.size == 1 && p[0].isArray -> arrayOf(arrayOf(linkAddress))
+                p.size == 1 && (List::class.java.isAssignableFrom(p[0]) || Collection::class.java.isAssignableFrom(p[0])) ->
+                    arrayOf(listOf(linkAddress))
+                p.size == 2 && p[0].isArray && p[1] == String::class.java ->
+                    arrayOf(arrayOf(linkAddress), null)
+                p.size == 2 && p[0].isArray && p[1] == Boolean::class.javaPrimitiveType ->
+                    arrayOf(arrayOf(linkAddress), true)
+                p.size == 2 && (List::class.java.isAssignableFrom(p[0]) || Collection::class.java.isAssignableFrom(p[0])) &&
+                    p[1] == String::class.java -> arrayOf(listOf(linkAddress), null)
+                p.size == 2 && (List::class.java.isAssignableFrom(p[0]) || Collection::class.java.isAssignableFrom(p[0])) &&
+                    p[1] == Boolean::class.javaPrimitiveType -> arrayOf(listOf(linkAddress), true)
+                else -> continue
+            }
+            try {
+                val res = m.invoke(mgr, *args)
+                if (res != null) {
+                    return extractTunResult(res)
+                } else {
+                    invokedReturnedNull = true
+                }
+            } catch (t: Throwable) {
+                lastError = t.cause ?: t
+            }
+        }
+
+        // Raw Parcel transact fallback (bypasses Proxy classloader/visibility quirks)
+        val rawResult = tryRawCreateTunInterface(stubClass, wrappedBinder, descriptor, linkAddress)
+        if (rawResult.first != null) return rawResult.first!!
+
         if (lastError != null) throw lastError
-        return null
+
+        val foundSigs = allMethods
+            .filter { it.name.contains("Tun", ignoreCase = true) || it.name.contains("create", ignoreCase = true) }
+            .joinToString("; ") { m -> "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})" }
+            .ifBlank { "none" }
+        val diag = "SDK=${Build.VERSION.SDK_INT}, cls=${mgr.javaClass.simpleName}, desc=$descriptor, " +
+            "nullRet=$invokedReturnedNull, raw=${rawResult.second}, methods=[$foundSigs]"
+        throw IllegalStateException(diag)
+    }
+
+    private fun tryRawCreateTunInterface(
+        stubClass: Class<*>,
+        wrappedBinder: IBinder,
+        descriptor: String,
+        linkAddress: LinkAddress,
+    ): Pair<Pair<String, ParcelFileDescriptor>?, String> {
+        val txField = try {
+            stubClass.declaredFields.firstOrNull { it.name == "TRANSACTION_createTunInterface" }
+                ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    HiddenApiBypass.getStaticFields(stubClass)
+                        .filterIsInstance<java.lang.reflect.Field>()
+                        .firstOrNull { it.name == "TRANSACTION_createTunInterface" }
+                } else {
+                    null
+                }
+        } catch (_: Throwable) {
+            null
+        } ?: return null to "noTxField"
+
+        return try {
+            txField.isAccessible = true
+            val code = txField.getInt(null)
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(descriptor)
+                data.writeTypedArray(arrayOf(linkAddress), 0)
+                val status = wrappedBinder.transact(code, data, reply, 0)
+                reply.readException()
+                if (!status) return null to "txFalse(code=$code)"
+                val replySize = reply.dataSize()
+                val startPos = reply.dataPosition()
+                val nonNullFlag = reply.readInt()
+                if (nonNullFlag == 0) {
+                    return null to "replyNull(code=$code,size=$replySize)"
+                }
+                // Try TestNetworkInterface.CREATOR first
+                val tniClass = loadFrameworkClass("android.net.TestNetworkInterface")
+                if (tniClass != null) {
+                    try {
+                        reply.setDataPosition(startPos)
+                        val creatorField = tniClass.getField("CREATOR")
+                        val creator = creatorField.get(null) as? android.os.Parcelable.Creator<*>
+                        if (creator != null) {
+                            val obj = reply.readTypedObject(creator)
+                            if (obj != null) return extractTunResult(obj) to "ok"
+                        }
+                    } catch (_: Throwable) {
+                        reply.setDataPosition(startPos + 4)
+                    }
+                }
+                val pfd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    reply.readParcelable(ParcelFileDescriptor::class.java.classLoader, ParcelFileDescriptor::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    reply.readParcelable(ParcelFileDescriptor::class.java.classLoader) as? ParcelFileDescriptor
+                }
+                val iface = reply.readString() ?: "testtun0"
+                if (pfd != null) (iface to pfd) to "ok"
+                else null to "noPfd(code=$code,size=$replySize)"
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        } catch (t: Throwable) {
+            val e = t.cause ?: t
+            null to "txErr:${e.javaClass.simpleName}:${e.message}"
+        }
+    }
+
+    private fun extractTunResult(testNetInterface: Any): Pair<String, ParcelFileDescriptor> {
+        val methods = collectAllMethods(testNetInterface.javaClass)
+        val ifaceName = try {
+            val m = methods.firstOrNull { it.name == "getInterfaceName" && it.parameterTypes.isEmpty() }
+            m?.isAccessible = true
+            m?.invoke(testNetInterface) as? String
+        } catch (_: Throwable) {
+            null
+        } ?: try {
+            val f = testNetInterface.javaClass.getDeclaredField("mInterfaceName")
+            f.isAccessible = true
+            f.get(testNetInterface) as? String
+        } catch (_: Throwable) {
+            null
+        } ?: "testtun0"
+
+        val pfd = try {
+            val m = methods.firstOrNull { it.name == "getFileDescriptor" && it.parameterTypes.isEmpty() }
+            m?.isAccessible = true
+            m?.invoke(testNetInterface) as? ParcelFileDescriptor
+        } catch (_: Throwable) {
+            null
+        } ?: try {
+            val f = testNetInterface.javaClass.getDeclaredField("mFileDescriptor")
+            f.isAccessible = true
+            f.get(testNetInterface) as? ParcelFileDescriptor
+        } catch (_: Throwable) {
+            null
+        } ?: throw IllegalStateException("لم يُرجِع النظام مقبض ملف TUN.")
+
+        return ifaceName to pfd
     }
 
     private fun invokeSetupTestNetwork(
@@ -455,8 +641,9 @@ class ShizukuVpnTetherManager(
         linkProps: LinkProperties,
         binder: IBinder,
     ) {
-        val methods = mgr.javaClass.methods.filter { it.name == "setupTestNetwork" }
+        val methods = collectAllMethods(mgr.javaClass).filter { it.name == "setupTestNetwork" }
         for (m in methods) {
+            m.isAccessible = true
             val p = m.parameterTypes
             if (p.size == 3 && p[0] == LinkProperties::class.java && p[1] == Boolean::class.javaPrimitiveType) {
                 m.invoke(mgr, linkProps, false, binder)
@@ -464,6 +651,7 @@ class ShizukuVpnTetherManager(
             }
         }
         for (m in methods) {
+            m.isAccessible = true
             val p = m.parameterTypes
             when {
                 p.size == 2 && p[0] == String::class.java -> {
@@ -477,6 +665,7 @@ class ShizukuVpnTetherManager(
             }
         }
         for (m in methods) {
+            m.isAccessible = true
             val p = m.parameterTypes
             if (p.size == 2 && p[0] == LinkProperties::class.java) {
                 m.invoke(mgr, linkProps, binder)
