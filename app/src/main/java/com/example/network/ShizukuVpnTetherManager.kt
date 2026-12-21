@@ -484,11 +484,13 @@ class ShizukuVpnTetherManager(
         linkAddress: LinkAddress,
     ): Pair<String, ParcelFileDescriptor> {
         val allMethods = collectAllMethods(mgr.javaClass)
-        val createMethods = allMethods.filter { it.name == "createTunInterface" }
+        val tunMethods = allMethods.filter { it.name == "createTunInterface" }
+        val ifaceMethods = allMethods.filter { it.name == "createInterface" }
         var lastError: Throwable? = null
         var invokedReturnedNull = false
 
-        for (m in createMethods) {
+        // 1. Android 11–13+ createTunInterface(...)
+        for (m in tunMethods) {
             m.isAccessible = true
             val p = m.parameterTypes
             val args: Array<Any?> = when {
@@ -507,17 +509,48 @@ class ShizukuVpnTetherManager(
             }
             try {
                 val res = m.invoke(mgr, *args)
-                if (res != null) {
-                    return extractTunResult(res)
-                } else {
-                    invokedReturnedNull = true
-                }
+                if (res != null) return extractTunResult(res)
+                invokedReturnedNull = true
             } catch (t: Throwable) {
                 lastError = t.cause ?: t
             }
         }
 
-        // Raw Parcel transact fallback (bypasses Proxy classloader/visibility quirks)
+        // 2. Android 12–17 Connectivity APEX createInterface(isTun, hasCarrier, bringUp, disableIpv6Delay, LinkAddress[], String)
+        val boolType = Boolean::class.javaPrimitiveType
+        for (m in ifaceMethods) {
+            m.isAccessible = true
+            val p = m.parameterTypes
+            val args: Array<Any?> = when {
+                p.size == 6 &&
+                    p[0] == boolType && p[1] == boolType && p[2] == boolType && p[3] == boolType &&
+                    p[4].isArray && p[5] == String::class.java ->
+                    arrayOf(true, true, true, true, arrayOf(linkAddress), null)
+                p.size == 5 &&
+                    p[0] == boolType && p[1] == boolType && p[2] == boolType &&
+                    p[3].isArray && p[4] == String::class.java ->
+                    arrayOf(true, true, true, arrayOf(linkAddress), null)
+                p.size == 4 &&
+                    p[0] == boolType && p[1] == boolType &&
+                    p[2].isArray && p[3] == String::class.java ->
+                    arrayOf(true, true, arrayOf(linkAddress), null)
+                p.size == 3 &&
+                    p[0] == boolType && p[1] == boolType && p[2].isArray ->
+                    arrayOf(true, true, arrayOf(linkAddress))
+                p.size == 2 && p[0] == boolType && p[1].isArray ->
+                    arrayOf(true, arrayOf(linkAddress))
+                else -> continue
+            }
+            try {
+                val res = m.invoke(mgr, *args)
+                if (res != null) return extractTunResult(res)
+                invokedReturnedNull = true
+            } catch (t: Throwable) {
+                lastError = t.cause ?: t
+            }
+        }
+
+        // 3. Raw Parcel transact fallback (bypasses Proxy classloader/visibility quirks)
         val rawResult = tryRawCreateTunInterface(stubClass, wrappedBinder, descriptor, linkAddress)
         if (rawResult.first != null) return rawResult.first!!
 
@@ -570,6 +603,7 @@ class ShizukuVpnTetherManager(
                 }
                 // Try TestNetworkInterface.CREATOR first
                 val tniClass = loadFrameworkClass("android.net.TestNetworkInterface")
+                    ?: loadFrameworkClass("android.net.connectivity.android.net.TestNetworkInterface")
                 if (tniClass != null) {
                     try {
                         reply.setDataPosition(startPos)
@@ -641,15 +675,70 @@ class ShizukuVpnTetherManager(
         linkProps: LinkProperties,
         binder: IBinder,
     ) {
-        val methods = collectAllMethods(mgr.javaClass).filter { it.name == "setupTestNetwork" }
+        val allMethods = collectAllMethods(mgr.javaClass)
+        val methods = allMethods.filter { it.name == "setupTestNetwork" }
+        val boolType = Boolean::class.javaPrimitiveType
+        val intArrayType = IntArray::class.java
+
+        // 5-arg: (String iface, LinkProperties lp, boolean isMetered, int[] administratorUids, IBinder binder)
         for (m in methods) {
             m.isAccessible = true
             val p = m.parameterTypes
-            if (p.size == 3 && p[0] == LinkProperties::class.java && p[1] == Boolean::class.javaPrimitiveType) {
-                m.invoke(mgr, linkProps, false, binder)
-                return
+            if (p.size == 5 && p[0] == String::class.java && p[1] == LinkProperties::class.java &&
+                p[2] == boolType && p[3] == intArrayType
+            ) {
+                try {
+                    m.invoke(mgr, null, linkProps, false, intArrayOf(), binder)
+                    return
+                } catch (t: Throwable) {
+                    val cause = t.cause ?: t
+                    if (cause is IllegalArgumentException) {
+                        m.invoke(mgr, ifaceName, linkProps, false, intArrayOf(), binder)
+                        return
+                    }
+                    throw cause
+                }
             }
         }
+        // 4-arg overloads
+        for (m in methods) {
+            m.isAccessible = true
+            val p = m.parameterTypes
+            when {
+                p.size == 4 && p[0] == String::class.java && p[1] == LinkProperties::class.java && p[2] == boolType -> {
+                    m.invoke(mgr, null, linkProps, false, binder)
+                    return
+                }
+                p.size == 4 && p[0] == LinkProperties::class.java && p[1] == boolType && p[2] == intArrayType -> {
+                    m.invoke(mgr, linkProps, false, intArrayOf(), binder)
+                    return
+                }
+                p.size == 4 && p[0] == String::class.java && p[1] == boolType && p[2] == intArrayType -> {
+                    m.invoke(mgr, ifaceName, false, intArrayOf(), binder)
+                    return
+                }
+            }
+        }
+        // 3-arg overloads
+        for (m in methods) {
+            m.isAccessible = true
+            val p = m.parameterTypes
+            when {
+                p.size == 3 && p[0] == LinkProperties::class.java && p[1] == boolType -> {
+                    m.invoke(mgr, linkProps, false, binder)
+                    return
+                }
+                p.size == 3 && p[0] == String::class.java && p[1] == boolType -> {
+                    m.invoke(mgr, ifaceName, false, binder)
+                    return
+                }
+                p.size == 3 && p[0] == String::class.java && p[1] == LinkProperties::class.java -> {
+                    m.invoke(mgr, ifaceName, linkProps, binder)
+                    return
+                }
+            }
+        }
+        // 2-arg overloads
         for (m in methods) {
             m.isAccessible = true
             val p = m.parameterTypes
@@ -658,21 +747,16 @@ class ShizukuVpnTetherManager(
                     m.invoke(mgr, ifaceName, binder)
                     return
                 }
-                p.size == 3 && p[0] == String::class.java && p[1] == Boolean::class.javaPrimitiveType -> {
-                    m.invoke(mgr, ifaceName, false, binder)
+                p.size == 2 && p[0] == LinkProperties::class.java -> {
+                    m.invoke(mgr, linkProps, binder)
                     return
                 }
             }
         }
-        for (m in methods) {
-            m.isAccessible = true
-            val p = m.parameterTypes
-            if (p.size == 2 && p[0] == LinkProperties::class.java) {
-                m.invoke(mgr, linkProps, binder)
-                return
-            }
-        }
-        throw IllegalStateException("لم يتم العثور على دالة setupTestNetwork متوافقة على هذا الإصدار.")
+        val sigs = methods.joinToString("; ") { m ->
+            "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})"
+        }.ifBlank { "none" }
+        throw IllegalStateException("setupTestNetwork غير متوافقة: [$sigs]")
     }
 
     private fun createLinkAddress(address: InetAddress, prefixLen: Int): LinkAddress {
