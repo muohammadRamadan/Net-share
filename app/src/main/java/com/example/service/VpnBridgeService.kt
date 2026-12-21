@@ -47,6 +47,8 @@ class VpnBridgeService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var isBroadcasting = false
+    private var shizukuBaseNote: String? = null
+    private var isShizukuSession = false
 
     override fun onCreate() {
         super.onCreate()
@@ -214,6 +216,8 @@ class VpnBridgeService : Service() {
 
         var shizukuOk = false
         var shizukuIface: String? = null
+        var shizukuWarning: String? = null
+        var shizukuNote: String? = null
         if (isShizukuMode) {
             val socksPort = if (config.socksPort == config.httpPort) config.httpPort + 1 else config.socksPort
             val shizukuResult = shizukuTether?.start(
@@ -238,9 +242,16 @@ class VpnBridgeService : Service() {
                 stopSelf()
                 return
             }
+            val res = shizukuResult.getOrThrow()
             shizukuOk = true
-            shizukuIface = shizukuResult.getOrNull()
+            shizukuIface = res.ifaceName
+            shizukuWarning = res.warning
+            shizukuNote = res.statusNote
+            shizukuBaseNote = res.statusNote
+            isShizukuSession = true
         } else {
+            isShizukuSession = false
+            shizukuBaseNote = null
             wifiBroadcaster?.start(
                 mode = config.mode,
                 customWifiEnabled = config.customWifiEnabled,
@@ -257,12 +268,14 @@ class VpnBridgeService : Service() {
                 socksServerRunning = socksStarted,
                 shizukuTunnelRunning = shizukuOk,
                 shizukuInterfaceName = shizukuIface,
+                errorMessage = shizukuWarning,
                 credentials = if (isShizukuMode) {
                     it.credentials.copy(
                         ssid = null,
                         password = null,
                         hostIp = vpnInfo.localShareIp ?: "192.168.43.1",
-                        note = "شغّل نقطة اتصال الهاتف العادية بأي اسم وكلمة سر، وسيتصل الهاتف الثاني بـ VPN مباشرة بدون أي بروكسي!"
+                        note = shizukuNote
+                            ?: "شغّل نقطة اتصال الهاتف العادية بأي اسم وكلمة سر، وسيتصل الهاتف الثاني بـ VPN مباشرة بدون أي بروكسي!"
                     )
                 } else {
                     it.credentials
@@ -312,14 +325,24 @@ class VpnBridgeService : Service() {
             while (isActive && isBroadcasting) {
                 val info = vpnMonitor.refresh()
                 val snapshot = stats.sampleAndSnapshot()
+                val tunStats = if (isShizukuSession) shizukuTether?.getTunnelStats() else null
                 BridgeStateHolder.update { current ->
                     val resolvedHost = current.credentials.hostIp
                         ?.takeIf { it.isNotBlank() && it != "0.0.0.0" }
                         ?: info.localShareIp
                         ?: current.credentials.hostIp
+                    val updatedNote = if (isShizukuSession && shizukuBaseNote != null) {
+                        if (tunStats != null && (tunStats.first > 0L || tunStats.second > 0L)) {
+                            "${shizukuBaseNote}\nحركة النفق: ↑ ${com.example.network.ByteFormat.formatBytes(tunStats.first)} / ↓ ${com.example.network.ByteFormat.formatBytes(tunStats.second)}"
+                        } else {
+                            shizukuBaseNote
+                        }
+                    } else {
+                        current.credentials.note
+                    }
                     current.copy(
                         vpnInfo = info,
-                        credentials = current.credentials.copy(hostIp = resolvedHost),
+                        credentials = current.credentials.copy(hostIp = resolvedHost, note = updatedNote),
                         telemetry = snapshot,
                     )
                 }

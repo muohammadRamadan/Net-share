@@ -20,7 +20,17 @@ import java.io.File
 import java.lang.reflect.Proxy
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+data class ShizukuStartResult(
+    val ifaceName: String,
+    val preferTestNetworksOk: Boolean,
+    val statusNote: String,
+    val warning: String? = null,
+)
 
 /**
  * Rootless transparent VPN hotspot bridge powered by Shizuku (Android 11–16+).
@@ -58,8 +68,17 @@ class ShizukuVpnTetherManager(
         authUsername: String,
         authPassword: String,
         dnsServers: List<String>,
-    ): Result<String> {
-        if (running.get()) return Result.success(activeInterfaceName ?: "testtun0")
+    ): Result<ShizukuStartResult> {
+        if (running.get()) {
+            val iface = activeInterfaceName ?: "testtun0"
+            return Result.success(
+                ShizukuStartResult(
+                    ifaceName = iface,
+                    preferTestNetworksOk = preferTestNetworksSet,
+                    statusNote = "النفق $iface يعمل حالياً.",
+                )
+            )
+        }
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return Result.failure(IllegalStateException("يتطلب وضع Shizuku نظام Android 11 أو أحدث."))
@@ -128,7 +147,9 @@ class ShizukuVpnTetherManager(
                 } else {
                     addDnsServersCompat(this, dnsList)
                 }
-                addRouteCompat(this, createDefaultRoute(ipv4Addr))
+                // Connected subnet route + point-to-point default route (gateway MUST be null on TUN)
+                addRouteCompat(this, createRoute(TUN_SUBNET_IPV4, TUN_PREFIX_LEN, null))
+                addRouteCompat(this, createRoute("0.0.0.0", 0, null))
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     mtu = TUN_MTU
                 }
@@ -137,17 +158,20 @@ class ShizukuVpnTetherManager(
             val binder = Binder()
             serviceBinder = binder
             invokeSetupTestNetwork(testNetMgr, ifaceName, linkProps, binder)
-            stats.log(LogCategory.SYSTEM, "تم تسجيل شبكة الاختبار كمنبع إنترنت لنقطة الاتصال")
+            stats.log(LogCategory.SYSTEM, "تم تسجيل شبكة الاختبار ($ifaceName) كمنبع إنترنت لنقطة الاتصال")
 
-            // 4. Prefer test networks for Android's native Mobile Hotspot (SoftAP)
-            val tetheringEnabled = setPreferTestNetworks(true)
+            // 4. Prefer test networks for Android's native Mobile Hotspot (SoftAP) and verify result code
+            val (tetheringEnabled, tetherDetail) = setPreferTestNetworks(true)
+            val warningMsg: String?
+            val statusNote: String
             if (!tetheringEnabled) {
-                stats.log(
-                    LogCategory.ERROR,
-                    "تنبيه: تعذّر تفعيل setPreferTestNetworks تلقائياً — أعد تشغيل نقطة الاتصال وجرّب مجدداً."
-                )
+                warningMsg = "تم إنشاء نفق $ifaceName، لكن فشل تحويل مسار نقطة الاتصال عبر Shizuku ($tetherDetail) — لذلك سيخرج الهاتف الثاني بالـ IP الأساسي بدون VPN."
+                statusNote = "تحذير: فشل تحويل نقطة الاتصال ($tetherDetail)"
+                stats.log(LogCategory.ERROR, warningMsg)
             } else {
-                stats.log(LogCategory.SYSTEM, "تم تحويل مسار نقطة الاتصال تلقائياً عبر نفق VPN (بدون بروكسي!)")
+                warningMsg = null
+                statusNote = "النفق $ifaceName نشط ($tetherDetail). أطفئ نقطة الاتصال ثم أعد تشغيلها، وبعدها اتصل من الهاتف الثاني."
+                stats.log(LogCategory.SYSTEM, "تم تحويل مسار نقطة الاتصال عبر نفق VPN ($tetherDetail) — أعد تشغيل نقطة الاتصال")
             }
 
             // 5. Write hev-socks5-tunnel YAML config and start native tun2socks engine
@@ -165,6 +189,9 @@ class ShizukuVpnTetherManager(
                 try {
                     stats.log(LogCategory.SYSTEM, "بدء محرك التوجيه الشفاف (hev-socks5-tunnel -> SOCKS5:$socksPort)")
                     TProxyService.TProxyStartService(configFile.absolutePath, fdInt)
+                    if (running.get()) {
+                        stats.log(LogCategory.ERROR, "انتهى محرك التوجيه الشفاف بشكل مبكر")
+                    }
                 } catch (t: Throwable) {
                     if (running.get()) {
                         stats.log(LogCategory.ERROR, "توقف محرك التوجيه الشفاف: ${t.message}")
@@ -177,7 +204,14 @@ class ShizukuVpnTetherManager(
                 start()
             }
 
-            Result.success(ifaceName)
+            Result.success(
+                ShizukuStartResult(
+                    ifaceName = ifaceName,
+                    preferTestNetworksOk = tetheringEnabled,
+                    statusNote = statusNote,
+                    warning = warningMsg,
+                )
+            )
         } catch (t: Throwable) {
             val unwrapped = t.cause ?: t
             val rawMsg = unwrapped.message ?: unwrapped.javaClass.simpleName
@@ -185,6 +219,25 @@ class ShizukuVpnTetherManager(
             stop()
             val conciseMsg = if (rawMsg.length > 220) rawMsg.take(220) + "…" else rawMsg
             Result.failure(IllegalStateException("فشل تفعيل البث الشفاف عبر Shizuku: $conciseMsg"))
+        }
+    }
+
+    /**
+     * Returns (txBytes, rxBytes) reported by hev-socks5-tunnel, or null if unavailable.
+     */
+    fun getTunnelStats(): Pair<Long, Long>? {
+        if (!running.get()) return null
+        return try {
+            val arr = TProxyService.TProxyGetStats()
+            if (arr != null && arr.size >= 4) {
+                arr[1] to arr[3] // [txPackets, txBytes, rxPackets, rxBytes]
+            } else if (arr != null && arr.size >= 2) {
+                arr[0] to arr[1]
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -362,60 +415,147 @@ class ShizukuVpnTetherManager(
     }
 
     @SuppressLint("PrivateApi")
-    private fun setPreferTestNetworks(prefer: Boolean): Boolean {
+    private fun setPreferTestNetworks(prefer: Boolean): Pair<Boolean, String> {
         val mgr = tetheringManagerProxy ?: run {
             val rawTether = try {
                 SystemServiceHelper.getSystemService("tethering")
             } catch (_: Throwable) {
                 null
-            } ?: return false
+            } ?: return false to "خدمة tethering غير متاحة"
             val wrapped = ShizukuBinderWrapper(rawTether)
             val desc = safeInterfaceDescriptor(rawTether) ?: "android.net.ITetheringConnector"
             val stub = loadFrameworkClass("${desc}\$Stub")
                 ?: loadFrameworkClass("android.net.ITetheringConnector\$Stub")
                 ?: loadFrameworkClass("android.net.ITetheringManager\$Stub")
-                ?: return false
+                ?: return false to "تعذّر تحميل $desc"
             val created = stub.getMethod("asInterface", IBinder::class.java).invoke(null, wrapped)
-                ?: return false
+                ?: return false to "فشل asInterface لـ $desc"
             tetheringManagerProxy = created
             created
         }
 
         return try {
-            val method = collectAllMethods(mgr.javaClass).firstOrNull { it.name == "setPreferTestNetworks" }
-                ?: return false
+            val allMethods = collectAllMethods(mgr.javaClass)
+            val method = allMethods.firstOrNull { it.name == "setPreferTestNetworks" }
+                ?: run {
+                    val alt = allMethods
+                        .filter { it.name.contains("prefer", ignoreCase = true) || it.name.contains("test", ignoreCase = true) }
+                        .joinToString(",") { it.name }
+                        .ifBlank { "none" }
+                    return false to "الدالة غير موجودة [$alt]"
+                }
             method.isAccessible = true
             val params = method.parameterTypes
-            when (params.size) {
-                1 -> method.invoke(mgr, prefer)
+            val callbackCode = AtomicInteger(Int.MIN_VALUE)
+            val latch = CountDownLatch(1)
+
+            val invoked: Boolean = when (params.size) {
+                1 -> {
+                    method.invoke(mgr, prefer)
+                    true
+                }
                 2 -> {
-                    val listener = createIntResultListenerProxy(params[1])
+                    val listener = createIntResultListenerProxy(params[1], callbackCode, latch)
                     method.invoke(mgr, prefer, listener)
+                    true
                 }
                 3 -> {
-                    val listener = createIntResultListenerProxy(params[2])
+                    val listener = createIntResultListenerProxy(params[2], callbackCode, latch)
                     method.invoke(mgr, prefer, "com.android.shell", listener)
+                    true
                 }
-                else -> return false
+                4 -> {
+                    val listener = createIntResultListenerProxy(params[3], callbackCode, latch)
+                    method.invoke(mgr, prefer, "com.android.shell", null, listener)
+                    true
+                }
+                else -> return false to "عدد معاملات غير مدعوم (${params.size})"
+            }
+
+            if (!invoked) return false to "لم يتم الاستدعاء"
+            if (params.size >= 2) {
+                val gotCallback = latch.await(1_500L, TimeUnit.MILLISECONDS)
+                val code = callbackCode.get()
+                if (gotCallback && code != 0) {
+                    val msg = "code=$code (${tetherErrorLabel(code)})"
+                    stats.log(LogCategory.ERROR, "رفض النظام setPreferTestNetworks: $msg")
+                    return false to msg
+                }
+                if (prefer) preferTestNetworksSet = true
+                return true to if (gotCallback) "code=0" else "sent(${params.size}p)"
             }
             if (prefer) preferTestNetworksSet = true
-            true
+            true to "ok"
         } catch (t: Throwable) {
-            stats.log(LogCategory.ERROR, "تعذّر تفعيل setPreferTestNetworks: ${(t.cause ?: t).message}")
-            false
+            val msg = (t.cause ?: t).let { "${it.javaClass.simpleName}: ${it.message}" }
+            stats.log(LogCategory.ERROR, "تعذّر تفعيل setPreferTestNetworks: $msg")
+            false to msg
         }
     }
 
-    private fun createIntResultListenerProxy(listenerClass: Class<*>): Any? {
+    private fun tetherErrorLabel(code: Int): String = when (code) {
+        0 -> "NO_ERROR"
+        1 -> "UNKNOWN_IFACE"
+        2 -> "SERVICE_UNAVAIL"
+        3 -> "UNSUPPORTED"
+        4 -> "UNAVAIL_IFACE"
+        5 -> "INTERNAL_ERROR"
+        6 -> "TETHER_IFACE_ERROR"
+        7 -> "UNTETHER_IFACE_ERROR"
+        8 -> "ENABLE_FORWARDING_ERROR"
+        9 -> "DISABLE_FORWARDING_ERROR"
+        10 -> "IFACE_CFG_ERROR"
+        11 -> "PROVISIONING_FAILED"
+        12 -> "DHCPSERVER_ERROR"
+        13 -> "ENTITLEMENT_UNKNOWN"
+        14 -> "NO_CHANGE_TETHERING_PERMISSION"
+        else -> "ERROR"
+    }
+
+    private fun createIntResultListenerProxy(
+        listenerClass: Class<*>,
+        callbackCode: AtomicInteger,
+        latch: CountDownLatch,
+    ): Any? {
         return try {
             if (listenerClass.isInterface) {
-                val callbackBinder = Binder()
+                val listenerDesc = listenerClass.name
+                val callbackBinder = object : Binder() {
+                    override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                        if (code == IBinder.FIRST_CALL_TRANSACTION) {
+                            try {
+                                data.enforceInterface(listenerDesc)
+                            } catch (_: Throwable) {
+                                data.setDataPosition(0)
+                                try {
+                                    data.readString()
+                                } catch (_: Throwable) {
+                                }
+                            }
+                            val resultCode = try {
+                                data.readInt()
+                            } catch (_: Throwable) {
+                                -999
+                            }
+                            callbackCode.set(resultCode)
+                            latch.countDown()
+                            return true
+                        }
+                        return super.onTransact(code, data, reply, flags)
+                    }
+                }
                 Proxy.newProxyInstance(
                     listenerClass.classLoader,
                     arrayOf(listenerClass),
                 ) { proxy, method, args ->
                     when (method.name) {
                         "asBinder" -> callbackBinder
+                        "onResult" -> {
+                            val code = (args?.firstOrNull() as? Int) ?: -999
+                            callbackCode.set(code)
+                            latch.countDown()
+                            null
+                        }
                         "toString" -> "IIntResultListenerProxy"
                         "hashCode" -> System.identityHashCode(proxy)
                         "equals" -> args != null && args.isNotEmpty() && proxy === args[0]
@@ -807,18 +947,18 @@ class ShizukuVpnTetherManager(
     }
 
     @SuppressLint("PrivateApi")
-    private fun createDefaultRoute(gateway: InetAddress): RouteInfo {
+    private fun createRoute(prefixIp: String, prefixLen: Int, gateway: InetAddress?): RouteInfo {
         val ipPrefixClass = loadFrameworkClass("android.net.IpPrefix")
             ?: Class.forName("android.net.IpPrefix")
         val prefixCtor = ipPrefixClass.getConstructor(InetAddress::class.java, Int::class.javaPrimitiveType)
-        val anyV4Prefix = prefixCtor.newInstance(InetAddress.getByName("0.0.0.0"), 0)
+        val prefix = prefixCtor.newInstance(InetAddress.getByName(prefixIp), prefixLen)
         val routeCtor = RouteInfo::class.java.getConstructor(
             ipPrefixClass,
             InetAddress::class.java,
             String::class.java,
             Int::class.javaPrimitiveType,
         )
-        return routeCtor.newInstance(anyV4Prefix, gateway, activeInterfaceName, 1)
+        return routeCtor.newInstance(prefix, gateway, activeInterfaceName, 1)
     }
 
     private fun writeHevConfig(
@@ -864,6 +1004,7 @@ class ShizukuVpnTetherManager(
 
     companion object {
         private const val TUN_IPV4 = "10.111.222.1"
+        private const val TUN_SUBNET_IPV4 = "10.111.222.0"
         private const val TUN_PREFIX_LEN = 24
         private const val TUN_MTU = 1400
     }

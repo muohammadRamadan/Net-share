@@ -272,6 +272,7 @@ class Socks5ProxyServer(
             } catch (_: Exception) {
             }
             if (vpnNetwork != null && !killSwitchEnabled) {
+                stats.log(LogCategory.ERROR, "تنبيه SOCKS5: تعذّر الربط عبر VPN لـ $host:$port (${e.message}) — استخدام المسار الافتراضي")
                 return Socket().apply {
                     connect(InetSocketAddress(InetAddress.getByName(host), port), CONNECT_TIMEOUT_MS)
                 }
