@@ -688,13 +688,22 @@ class ShizukuVpnTetherManager(
                 p[2] == boolType && p[3] == intArrayType
             ) {
                 try {
-                    m.invoke(mgr, null, linkProps, false, intArrayOf(), binder)
+                    m.invoke(mgr, ifaceName, linkProps, false, intArrayOf(), binder)
                     return
                 } catch (t: Throwable) {
                     val cause = t.cause ?: t
-                    if (cause is IllegalArgumentException) {
-                        m.invoke(mgr, ifaceName, linkProps, false, intArrayOf(), binder)
-                        return
+                    if (cause is IllegalArgumentException || cause is NullPointerException) {
+                        try {
+                            m.invoke(mgr, ifaceName, null, false, intArrayOf(), binder)
+                            return
+                        } catch (t2: Throwable) {
+                            val cause2 = t2.cause ?: t2
+                            if (cause2 is IllegalArgumentException || cause2 is NullPointerException) {
+                                m.invoke(mgr, null, linkProps, false, intArrayOf(), binder)
+                                return
+                            }
+                            throw cause2
+                        }
                     }
                     throw cause
                 }
@@ -706,7 +715,16 @@ class ShizukuVpnTetherManager(
             val p = m.parameterTypes
             when {
                 p.size == 4 && p[0] == String::class.java && p[1] == LinkProperties::class.java && p[2] == boolType -> {
-                    m.invoke(mgr, null, linkProps, false, binder)
+                    try {
+                        m.invoke(mgr, ifaceName, linkProps, false, binder)
+                    } catch (t: Throwable) {
+                        val cause = t.cause ?: t
+                        if (cause is IllegalArgumentException || cause is NullPointerException) {
+                            m.invoke(mgr, ifaceName, null, false, binder)
+                        } else {
+                            throw cause
+                        }
+                    }
                     return
                 }
                 p.size == 4 && p[0] == LinkProperties::class.java && p[1] == boolType && p[2] == intArrayType -> {
