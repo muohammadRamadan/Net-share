@@ -14,9 +14,12 @@ import com.example.model.BridgeRuntimeState
 import com.example.model.BridgeStatus
 import com.example.model.ProxyConfig
 import com.example.model.SelfTestResult
+import com.example.model.ShizukuStatus
+import com.example.network.ShizukuHelper
 import com.example.network.VpnMonitor
 import com.example.service.BridgeStateHolder
 import com.example.service.VpnBridgeService
+import rikka.shizuku.Shizuku
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,16 +52,71 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     private val _selfTestResult = MutableStateFlow(SelfTestResult())
     val selfTestResult: StateFlow<SelfTestResult> = _selfTestResult.asStateFlow()
 
+    private val _shizukuStatus = MutableStateFlow(ShizukuHelper.queryStatus(appContext))
+    val shizukuStatus: StateFlow<ShizukuStatus> = _shizukuStatus.asStateFlow()
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        refreshShizukuStatus()
+    }
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        refreshShizukuStatus()
+    }
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, _ ->
+        if (requestCode == ShizukuHelper.PERMISSION_REQUEST_CODE) {
+            refreshShizukuStatus()
+        }
+    }
+
     init {
         vpnMonitor.start()
+        try {
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addBinderDeadListener(binderDeadListener)
+            Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+        } catch (_: Throwable) {
+        }
         // Keep VPN & local IP status fresh even when the foreground service is idle
         viewModelScope.launch(Dispatchers.IO) {
             while (isActive) {
+                refreshShizukuStatus()
                 if (runtimeState.value.status == BridgeStatus.IDLE || runtimeState.value.status == BridgeStatus.ERROR) {
                     val info = vpnMonitor.refresh()
                     BridgeStateHolder.updateVpnInfo(info)
                 }
                 delay(2_000L)
+            }
+        }
+    }
+
+    fun refreshShizukuStatus() {
+        _shizukuStatus.value = ShizukuHelper.queryStatus(appContext)
+    }
+
+    fun requestShizukuPermission() {
+        if (!ShizukuHelper.requestPermission()) {
+            ShizukuHelper.openShizukuApp(appContext)
+        }
+        refreshShizukuStatus()
+    }
+
+    fun openShizukuApp() {
+        ShizukuHelper.openShizukuApp(appContext)
+    }
+
+    fun openHotspotSettings() {
+        try {
+            val intent = Intent("android.settings.TETHER_SETTINGS").apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            appContext.startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                val intent = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                appContext.startActivity(intent)
+            } catch (_: Exception) {
+                openWifiSettings()
             }
         }
     }
@@ -207,6 +265,12 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        try {
+            Shizuku.removeBinderReceivedListener(binderReceivedListener)
+            Shizuku.removeBinderDeadListener(binderDeadListener)
+            Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        } catch (_: Throwable) {
+        }
         vpnMonitor.stop()
         super.onCleared()
     }

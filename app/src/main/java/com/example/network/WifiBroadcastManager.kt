@@ -38,6 +38,7 @@ class WifiBroadcastManager(
         stop()
         activeMode = mode
         when (mode) {
+            BridgeMode.SHIZUKU_HOTSPOT -> startExistingWifiMode()
             BridgeMode.WIFI_DIRECT -> startWifiDirect(customWifiEnabled, customWifiName, customWifiPassword)
             BridgeMode.LOCAL_HOTSPOT -> startLocalOnlyHotspot()
             BridgeMode.EXISTING_WIFI -> startExistingWifiMode()

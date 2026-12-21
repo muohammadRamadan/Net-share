@@ -73,6 +73,7 @@ fun VpnBridgeApp(
     val config by viewModel.config.collectAsStateWithLifecycle()
     val runtime by viewModel.runtimeState.collectAsStateWithLifecycle()
     val selfTestResult by viewModel.selfTestResult.collectAsStateWithLifecycle()
+    val shizukuStatus by viewModel.shizukuStatus.collectAsStateWithLifecycle()
 
     var currentTab by remember { mutableStateOf(AppTab.BROADCAST) }
 
@@ -190,8 +191,12 @@ fun VpnBridgeApp(
                         AppTab.BROADCAST -> BroadcastScreen(
                             runtime = runtime,
                             config = config,
+                            shizukuStatus = shizukuStatus,
                             hasWifiPermission = hasWifiPermission,
                             onRequestPermissions = requestNeededPermissions,
+                            onRequestShizukuPermission = { viewModel.requestShizukuPermission() },
+                            onOpenShizuku = { viewModel.openShizukuApp() },
+                            onOpenHotspotSettings = { viewModel.openHotspotSettings() },
                             onToggleBroadcast = { viewModel.toggleBroadcast() },
                             onSelectMode = { viewModel.selectMode(it) },
                             onSaveCustomWifi = { enabled, name, password ->

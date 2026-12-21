@@ -80,6 +80,7 @@ import com.example.model.BridgeMode
 import com.example.model.BridgeRuntimeState
 import com.example.model.BridgeStatus
 import com.example.model.ProxyConfig
+import com.example.model.ShizukuStatus
 import com.example.model.WifiCredentialHelper
 import com.example.network.ByteFormat
 import com.example.ui.components.BroadcastOrb
@@ -95,8 +96,12 @@ import com.example.ui.theme.MonoValueSmall
 fun BroadcastScreen(
     runtime: BridgeRuntimeState,
     config: ProxyConfig,
+    shizukuStatus: ShizukuStatus,
     hasWifiPermission: Boolean,
     onRequestPermissions: () -> Unit,
+    onRequestShizukuPermission: () -> Unit,
+    onOpenShizuku: () -> Unit,
+    onOpenHotspotSettings: () -> Unit,
     onToggleBroadcast: () -> Unit,
     onSelectMode: (BridgeMode) -> Unit,
     onSaveCustomWifi: (enabled: Boolean, name: String, password: String) -> Unit,
@@ -231,10 +236,11 @@ fun BroadcastScreen(
                 }
             }
 
-            // Permission Banner (only shown if missing)
+            // Permission Banner (only shown if missing and mode needs Wi-Fi Direct / Local Hotspot)
             item {
                 AnimatedVisibility(
-                    visible = !hasWifiPermission && config.mode != BridgeMode.EXISTING_WIFI,
+                    visible = !hasWifiPermission &&
+                        (config.mode == BridgeMode.WIFI_DIRECT || config.mode == BridgeMode.LOCAL_HOTSPOT),
                     enter = fadeIn() + expandVertically(),
                     exit = fadeOut() + shrinkVertically(),
                 ) {
@@ -346,13 +352,33 @@ fun BroadcastScreen(
                                 status = runtime.status,
                                 isVpnActive = vpnActive,
                                 onClick = {
-                                    if (!hasWifiPermission && config.mode != BridgeMode.EXISTING_WIFI && !isActive) {
-                                        onRequestPermissions()
-                                    } else {
-                                        onToggleBroadcast()
+                                    when {
+                                        isActive -> onToggleBroadcast()
+                                        config.mode == BridgeMode.SHIZUKU_HOTSPOT && !shizukuStatus.isReady -> {
+                                            if (shizukuStatus.isRunning && !shizukuStatus.hasPermission) {
+                                                onRequestShizukuPermission()
+                                            } else {
+                                                onOpenShizuku()
+                                            }
+                                        }
+                                        !hasWifiPermission && (config.mode == BridgeMode.WIFI_DIRECT || config.mode == BridgeMode.LOCAL_HOTSPOT) -> {
+                                            onRequestPermissions()
+                                        }
+                                        else -> onToggleBroadcast()
                                     }
                                 },
                             )
+
+                            if (runtime.shizukuTunnelRunning) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                StatusPill(
+                                    label = stringResource(R.string.shizuku_no_proxy_badge),
+                                    dotColor = colorScheme.primary,
+                                    containerColor = colorScheme.primaryContainer,
+                                    contentColor = colorScheme.primary,
+                                    icon = Icons.Rounded.VerifiedUser,
+                                )
+                            }
 
                             if (runtime.killSwitchTriggered) {
                                 Spacer(modifier = Modifier.height(8.dp))
@@ -369,46 +395,81 @@ fun BroadcastScreen(
                 }
             }
 
-            // Sharing Mode Selector
+            // Sharing Mode Selector (2x2 clean grid)
             item {
                 SectionHeader(
                     title = stringResource(R.string.mode_section_title),
                     icon = Icons.Rounded.Router,
                 )
                 Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        ModeOptionCard(
+                            title = stringResource(R.string.mode_shizuku),
+                            subtitle = stringResource(R.string.mode_shizuku_sub),
+                            icon = Icons.Rounded.VerifiedUser,
+                            selected = config.mode == BridgeMode.SHIZUKU_HOTSPOT,
+                            enabled = !isActive,
+                            onClick = { onSelectMode(BridgeMode.SHIZUKU_HOTSPOT) },
+                            testTag = "mode_shizuku_hotspot",
+                            modifier = Modifier.weight(1f),
+                        )
+                        ModeOptionCard(
+                            title = stringResource(R.string.mode_wifi_direct),
+                            subtitle = "مستقلة",
+                            icon = Icons.Rounded.WifiTethering,
+                            selected = config.mode == BridgeMode.WIFI_DIRECT,
+                            enabled = !isActive,
+                            onClick = { onSelectMode(BridgeMode.WIFI_DIRECT) },
+                            testTag = "mode_wifi_direct",
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        ModeOptionCard(
+                            title = stringResource(R.string.mode_local_hotspot),
+                            subtitle = "محلية",
+                            icon = Icons.Rounded.Wifi,
+                            selected = config.mode == BridgeMode.LOCAL_HOTSPOT,
+                            enabled = !isActive,
+                            onClick = { onSelectMode(BridgeMode.LOCAL_HOTSPOT) },
+                            testTag = "mode_local_hotspot",
+                            modifier = Modifier.weight(1f),
+                        )
+                        ModeOptionCard(
+                            title = stringResource(R.string.mode_existing_wifi),
+                            subtitle = "راوتر/هوتسبوت",
+                            icon = Icons.Rounded.Lan,
+                            selected = config.mode == BridgeMode.EXISTING_WIFI,
+                            enabled = !isActive,
+                            onClick = { onSelectMode(BridgeMode.EXISTING_WIFI) },
+                            testTag = "mode_existing_wifi",
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            // Shizuku Live Setup Card (visible when SHIZUKU_HOTSPOT is selected)
+            item {
+                AnimatedVisibility(
+                    visible = config.mode == BridgeMode.SHIZUKU_HOTSPOT,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically(),
                 ) {
-                    ModeOptionCard(
-                        title = stringResource(R.string.mode_wifi_direct),
-                        subtitle = "مستقلة",
-                        icon = Icons.Rounded.WifiTethering,
-                        selected = config.mode == BridgeMode.WIFI_DIRECT,
-                        enabled = !isActive,
-                        onClick = { onSelectMode(BridgeMode.WIFI_DIRECT) },
-                        testTag = "mode_wifi_direct",
-                        modifier = Modifier.weight(1f),
-                    )
-                    ModeOptionCard(
-                        title = stringResource(R.string.mode_local_hotspot),
-                        subtitle = "محلية",
-                        icon = Icons.Rounded.Wifi,
-                        selected = config.mode == BridgeMode.LOCAL_HOTSPOT,
-                        enabled = !isActive,
-                        onClick = { onSelectMode(BridgeMode.LOCAL_HOTSPOT) },
-                        testTag = "mode_local_hotspot",
-                        modifier = Modifier.weight(1f),
-                    )
-                    ModeOptionCard(
-                        title = stringResource(R.string.mode_existing_wifi),
-                        subtitle = "راوتر/هوتسبوت",
-                        icon = Icons.Rounded.Lan,
-                        selected = config.mode == BridgeMode.EXISTING_WIFI,
-                        enabled = !isActive,
-                        onClick = { onSelectMode(BridgeMode.EXISTING_WIFI) },
-                        testTag = "mode_existing_wifi",
-                        modifier = Modifier.weight(1f),
+                    ShizukuSetupCard(
+                        status = shizukuStatus,
+                        isActive = runtime.shizukuTunnelRunning,
+                        ifaceName = runtime.shizukuInterfaceName,
+                        onGrantPermission = onRequestShizukuPermission,
+                        onOpenShizuku = onOpenShizuku,
+                        onOpenHotspotSettings = onOpenHotspotSettings,
                     )
                 }
             }
@@ -981,4 +1042,107 @@ private fun EditWifiCredentialsDialog(
             }
         },
     )
+}
+
+@Composable
+private fun ShizukuSetupCard(
+    status: ShizukuStatus,
+    isActive: Boolean,
+    ifaceName: String?,
+    onGrantPermission: () -> Unit,
+    onOpenShizuku: () -> Unit,
+    onOpenHotspotSettings: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val (statusText, statusColor) = when {
+        !status.isSupportedAndroid -> stringResource(R.string.shizuku_status_old_android) to colorScheme.error
+        !status.isInstalled -> stringResource(R.string.shizuku_status_missing) to colorScheme.error
+        !status.isRunning -> stringResource(R.string.shizuku_status_stopped) to colorScheme.tertiary
+        !status.hasPermission -> stringResource(R.string.shizuku_status_no_perm) to colorScheme.tertiary
+        else -> stringResource(R.string.shizuku_status_ready) to colorScheme.primary
+    }
+
+    Surface(
+        color = colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(16.dp),
+        ) {
+            SectionHeader(
+                title = stringResource(R.string.shizuku_card_title),
+                icon = Icons.Rounded.VerifiedUser,
+                trailing = {
+                    StatusPill(
+                        label = if (isActive) "نشط" else if (status.isReady) "جاهز" else "غير جاهز",
+                        dotColor = if (isActive || status.isReady) colorScheme.primary else statusColor,
+                        containerColor = colorScheme.surfaceContainer,
+                        contentColor = if (isActive || status.isReady) colorScheme.primary else statusColor,
+                    )
+                },
+            )
+
+            Text(
+                text = if (isActive && !ifaceName.isNullOrBlank()) {
+                    "النفق الشفاف يعمل عبر ($ifaceName). كل الأجهزة المتصلة بنقطة الاتصال العادية تستخدم VPN الآن تلقائياً بدون بروكسي."
+                } else {
+                    statusText
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = colorScheme.onSurfaceVariant,
+            )
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(MaterialTheme.shapes.small)
+                    .background(colorScheme.surfaceContainer)
+                    .padding(12.dp),
+            ) {
+                Text("1. شغّل VPN وافتح Shizuku عبر تصحيح الأخطاء اللاسلكي.", style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurface)
+                Text("2. شغّل نقطة اتصال الهاتف العادية (بأي اسم وكلمة سر تريدها).", style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurface)
+                Text("3. اضغط تشغيل البث — الهاتف الثاني يتصل مباشرة بدون أي بروكسي!", style = MaterialTheme.typography.bodySmall, color = colorScheme.primary)
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                when {
+                    status.isSupportedAndroid && status.isRunning && !status.hasPermission -> {
+                        Button(
+                            onClick = onGrantPermission,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shizuku_grant_button"),
+                        ) {
+                            Text(stringResource(R.string.shizuku_action_grant))
+                        }
+                    }
+                    !status.isRunning || !status.isInstalled -> {
+                        Button(
+                            onClick = onOpenShizuku,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("shizuku_open_button"),
+                        ) {
+                            Text(stringResource(R.string.shizuku_action_open))
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = onOpenHotspotSettings,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("open_hotspot_settings_button"),
+                ) {
+                    Text(stringResource(R.string.shizuku_action_hotspot))
+                }
+            }
+        }
+    }
 }

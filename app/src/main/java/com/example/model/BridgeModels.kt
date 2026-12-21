@@ -1,9 +1,20 @@
 package com.example.model
 
 enum class BridgeMode {
+    SHIZUKU_HOTSPOT,
     WIFI_DIRECT,
     LOCAL_HOTSPOT,
     EXISTING_WIFI,
+}
+
+data class ShizukuStatus(
+    val isSupportedAndroid: Boolean = true,
+    val isInstalled: Boolean = false,
+    val isRunning: Boolean = false,
+    val hasPermission: Boolean = false,
+) {
+    val isReady: Boolean
+        get() = isSupportedAndroid && isRunning && hasPermission
 }
 
 enum class BridgeStatus {
@@ -159,6 +170,8 @@ data class BridgeRuntimeState(
     val activeMode: BridgeMode = BridgeMode.WIFI_DIRECT,
     val httpServerRunning: Boolean = false,
     val socksServerRunning: Boolean = false,
+    val shizukuTunnelRunning: Boolean = false,
+    val shizukuInterfaceName: String? = null,
     val activeHttpPort: Int = 8080,
     val activeSocksPort: Int = 1080,
     val credentials: HotspotCredentials = HotspotCredentials(),

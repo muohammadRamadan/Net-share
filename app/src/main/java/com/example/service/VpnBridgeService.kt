@@ -20,6 +20,7 @@ import com.example.model.BridgeStatus
 import com.example.model.LogCategory
 import com.example.model.ProxyConfig
 import com.example.network.HttpProxyServer
+import com.example.network.ShizukuVpnTetherManager
 import com.example.network.Socks5ProxyServer
 import com.example.network.TrafficStatsTracker
 import com.example.network.VpnMonitor
@@ -39,6 +40,7 @@ class VpnBridgeService : Service() {
     private lateinit var vpnMonitor: VpnMonitor
     private val stats = TrafficStatsTracker()
     private var wifiBroadcaster: WifiBroadcastManager? = null
+    private var shizukuTether: ShizukuVpnTetherManager? = null
     private var httpServer: HttpProxyServer? = null
     private var socksServer: Socks5ProxyServer? = null
     private var telemetryJob: Job? = null
@@ -58,6 +60,11 @@ class VpnBridgeService : Service() {
                 it.copy(telemetry = stats.sampleAndSnapshot())
             }
         }
+
+        shizukuTether = ShizukuVpnTetherManager(
+            context = this,
+            stats = stats,
+        )
 
         wifiBroadcaster = WifiBroadcastManager(
             context = this,
@@ -133,11 +140,13 @@ class VpnBridgeService : Service() {
             )
         }
 
+        val isShizukuMode = config.mode == BridgeMode.SHIZUKU_HOTSPOT
+
         val http = HttpProxyServer(
             port = config.httpPort,
             stats = stats,
             isVpnActive = { vpnMonitor.vpnInfo.value.isVpnActive },
-            getVpnNetwork = { vpnMonitor.activeVpnNetwork },
+            getVpnNetwork = { vpnMonitor.activeUpstreamNetwork },
             getShareIp = {
                 BridgeStateHolder.state.value.credentials.hostIp
                     ?: vpnMonitor.vpnInfo.value.localShareIp
@@ -152,13 +161,14 @@ class VpnBridgeService : Service() {
         )
 
         val httpResult = http.start()
-        if (httpResult.isFailure) {
+        if (httpResult.isFailure && !isShizukuMode) {
             val err = "تعذّر تشغيل خادم HTTP على المنفذ ${config.httpPort}: ${httpResult.exceptionOrNull()?.message}"
             BridgeStateHolder.update {
                 it.copy(
                     status = BridgeStatus.ERROR,
                     httpServerRunning = false,
                     socksServerRunning = false,
+                    shizukuTunnelRunning = false,
                     errorMessage = err,
                 )
             }
@@ -166,15 +176,17 @@ class VpnBridgeService : Service() {
             stopSelf()
             return
         }
-        httpServer = http
+        if (httpResult.isSuccess) httpServer = http
 
         var socksStarted = false
-        if (config.socksEnabled && config.socksPort != config.httpPort) {
+        val needSocks = isShizukuMode || (config.socksEnabled && config.socksPort != config.httpPort)
+        if (needSocks) {
+            val socksPort = if (config.socksPort == config.httpPort) config.httpPort + 1 else config.socksPort
             val socks = Socks5ProxyServer(
-                port = config.socksPort,
+                port = socksPort,
                 stats = stats,
                 isVpnActive = { vpnMonitor.vpnInfo.value.isVpnActive },
-                getVpnNetwork = { vpnMonitor.activeVpnNetwork },
+                getVpnNetwork = { vpnMonitor.activeUpstreamNetwork },
                 killSwitchEnabled = config.killSwitchEnabled,
                 authEnabled = config.authEnabled,
                 authUsername = config.authUsername,
@@ -186,25 +198,79 @@ class VpnBridgeService : Service() {
             if (socks.start().isSuccess) {
                 socksServer = socks
                 socksStarted = true
+            } else if (isShizukuMode) {
+                val err = "تعذّر تشغيل خادم SOCKS5 الداخلي على المنفذ $socksPort."
+                BridgeStateHolder.update {
+                    it.copy(
+                        status = BridgeStatus.ERROR,
+                        errorMessage = err,
+                    )
+                }
+                stopBroadcastInternal()
+                stopSelf()
+                return
             }
+        }
+
+        var shizukuOk = false
+        var shizukuIface: String? = null
+        if (isShizukuMode) {
+            val socksPort = if (config.socksPort == config.httpPort) config.httpPort + 1 else config.socksPort
+            val shizukuResult = shizukuTether?.start(
+                socksPort = socksPort,
+                authEnabled = config.authEnabled,
+                authUsername = config.authUsername,
+                authPassword = config.authPassword,
+                dnsServers = vpnInfo.dnsServers,
+            ) ?: Result.failure(IllegalStateException("محرك Shizuku غير مهيّأ."))
+
+            if (shizukuResult.isFailure) {
+                BridgeStateHolder.update {
+                    it.copy(
+                        status = BridgeStatus.ERROR,
+                        httpServerRunning = httpServer?.isRunning == true,
+                        socksServerRunning = socksStarted,
+                        shizukuTunnelRunning = false,
+                        errorMessage = shizukuResult.exceptionOrNull()?.message,
+                    )
+                }
+                stopBroadcastInternal()
+                stopSelf()
+                return
+            }
+            shizukuOk = true
+            shizukuIface = shizukuResult.getOrNull()
+        } else {
+            wifiBroadcaster?.start(
+                mode = config.mode,
+                customWifiEnabled = config.customWifiEnabled,
+                customWifiName = config.customWifiName,
+                customWifiPassword = config.customWifiPassword,
+            )
         }
 
         isBroadcasting = true
         BridgeStateHolder.update {
             it.copy(
                 status = BridgeStatus.ACTIVE,
-                httpServerRunning = true,
+                httpServerRunning = httpServer?.isRunning == true,
                 socksServerRunning = socksStarted,
+                shizukuTunnelRunning = shizukuOk,
+                shizukuInterfaceName = shizukuIface,
+                credentials = if (isShizukuMode) {
+                    it.credentials.copy(
+                        ssid = null,
+                        password = null,
+                        hostIp = vpnInfo.localShareIp ?: "192.168.43.1",
+                        note = "شغّل نقطة اتصال الهاتف العادية بأي اسم وكلمة سر، وسيتصل الهاتف الثاني بـ VPN مباشرة بدون أي بروكسي!"
+                    )
+                } else {
+                    it.credentials
+                },
                 telemetry = stats.sampleAndSnapshot(),
             )
         }
 
-        wifiBroadcaster?.start(
-            mode = config.mode,
-            customWifiEnabled = config.customWifiEnabled,
-            customWifiName = config.customWifiName,
-            customWifiPassword = config.customWifiPassword,
-        )
         startTelemetryLoop()
         updateNotification()
     }
@@ -217,6 +283,8 @@ class VpnBridgeService : Service() {
                 status = BridgeStatus.IDLE,
                 httpServerRunning = false,
                 socksServerRunning = false,
+                shizukuTunnelRunning = false,
+                shizukuInterfaceName = null,
                 killSwitchTriggered = false,
                 telemetry = stats.sampleAndSnapshot(),
             )
@@ -228,6 +296,7 @@ class VpnBridgeService : Service() {
         isBroadcasting = false
         telemetryJob?.cancel()
         telemetryJob = null
+        shizukuTether?.stop()
         httpServer?.stop()
         httpServer = null
         socksServer?.stop()

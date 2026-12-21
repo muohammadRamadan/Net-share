@@ -31,12 +31,26 @@
 
     <!-- Sharing Modes -->
     <string name="mode_section_title">طريقة بث الواي فاي</string>
+    <string name="mode_shizuku">Shizuku شفاف</string>
+    <string name="mode_shizuku_sub">بدون بروكسي!</string>
     <string name="mode_wifi_direct">واي فاي مباشر</string>
     <string name="mode_wifi_direct_desc">ينشئ شبكة جديدة مستقلة (موصى به)</string>
     <string name="mode_local_hotspot">نقطة محلية</string>
     <string name="mode_local_hotspot_desc">نقطة اتصال Android بدون فصل البيانات</string>
     <string name="mode_existing_wifi">الشبكة الحالية</string>
     <string name="mode_existing_wifi_desc">عبر نقطة الاتصال العادية أو نفس الراوتر</string>
+
+    <!-- Shizuku Transparent Mode -->
+    <string name="shizuku_card_title">وضع البث الشفاف عبر Shizuku</string>
+    <string name="shizuku_status_ready">Shizuku جاهز ومتصل</string>
+    <string name="shizuku_status_no_perm">يرجى منح إذن Shizuku</string>
+    <string name="shizuku_status_stopped">Shizuku مثبت لكنه غير مشغّل</string>
+    <string name="shizuku_status_missing">تطبيق Shizuku غير مثبت</string>
+    <string name="shizuku_status_old_android">يتطلب Android 11 فأحدث</string>
+    <string name="shizuku_action_grant">منح الإذن</string>
+    <string name="shizuku_action_open">فتح Shizuku</string>
+    <string name="shizuku_action_hotspot">إعدادات نقطة الاتصال</string>
+    <string name="shizuku_no_proxy_badge">بث شفاف نشط — لا حاجة لبروكسي على الهاتف الثاني!</string>
 
     <!-- Credentials Card -->
     <string name="credentials_title">بيانات ربط الهاتف الثاني</string>

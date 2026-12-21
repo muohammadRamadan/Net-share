@@ -26,6 +26,13 @@ class VpnMonitor(context: Context) {
     var activeVpnNetwork: Network? = null
         private set
 
+    @Volatile
+    var activePhysicalNetwork: Network? = null
+        private set
+
+    val activeUpstreamNetwork: Network?
+        get() = activeVpnNetwork ?: activePhysicalNetwork
+
     private var registered = false
 
     private val vpnCallback = object : ConnectivityManager.NetworkCallback() {
@@ -82,6 +89,7 @@ class VpnMonitor(context: Context) {
     fun refresh(): VpnInfo {
         val detectedVpn = findActiveVpnNetwork()
         activeVpnNetwork = detectedVpn
+        activePhysicalNetwork = findActiveNonTestUpstreamNetwork()
 
         val vpnLinkProps = detectedVpn?.let {
             try {
@@ -127,6 +135,24 @@ class VpnMonitor(context: Context) {
             allNetworks.firstOrNull { network ->
                 val caps = connectivityManager.getNetworkCapabilities(network)
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun findActiveNonTestUpstreamNetwork(): Network? {
+        return try {
+            @Suppress("DEPRECATION")
+            val allNetworks = connectivityManager.allNetworks
+            allNetworks.firstOrNull { network ->
+                val caps = connectivityManager.getNetworkCapabilities(network) ?: return@firstOrNull false
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    !caps.hasTransport(7) && // NetworkCapabilities.TRANSPORT_TEST (@TestApi)
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
             }
         } catch (_: Exception) {
             null

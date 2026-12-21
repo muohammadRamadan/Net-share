@@ -5,6 +5,10 @@ import com.example.model.LogCategory
 import java.io.DataInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -146,7 +150,7 @@ class Socks5ProxyServer(
             input.readUnsignedByte() // RSV
             val atyp = input.readUnsignedByte()
 
-            if (reqVer != 0x05 || cmd != 0x01) {
+            if (reqVer != 0x05 || (cmd != 0x01 && cmd != 0x03)) {
                 sendReply(output, 0x07) // Command not supported
                 return
             }
@@ -183,6 +187,11 @@ class Socks5ProxyServer(
                 return
             } else {
                 onKillSwitchTriggered(false)
+            }
+
+            if (cmd == 0x03) {
+                handleUdpAssociate(clientSocket, input, output, clientIp)
+                return
             }
 
             stats.onConnectionOpened(clientIp, "$targetHost:$targetPort")
@@ -268,6 +277,160 @@ class Socks5ProxyServer(
                 }
             }
             throw e
+        }
+    }
+
+    private fun handleUdpAssociate(
+        controlSocket: Socket,
+        controlIn: DataInputStream,
+        controlOut: OutputStream,
+        clientIp: String,
+    ) {
+        val bindAddr = controlSocket.localAddress ?: InetAddress.getByName("127.0.0.1")
+        val clientRelay = DatagramSocket(0, bindAddr)
+        val remoteSocket = DatagramSocket(0)
+        val active = AtomicBoolean(true)
+
+        val vpnNet = getVpnNetwork()
+        if (vpnNet != null) {
+            try {
+                vpnNet.bindSocket(remoteSocket)
+            } catch (_: Exception) {
+            }
+        }
+
+        try {
+            val port = clientRelay.localPort
+            val addrBytes = if (bindAddr is Inet6Address) bindAddr.address else (bindAddr as? Inet4Address)?.address ?: byteArrayOf(127, 0, 0, 1)
+            val atypByte: Byte = if (bindAddr is Inet6Address) 0x04 else 0x01
+            val reply = ByteArray(4 + addrBytes.size + 2)
+            reply[0] = 0x05
+            reply[1] = 0x00
+            reply[2] = 0x00
+            reply[3] = atypByte
+            System.arraycopy(addrBytes, 0, reply, 4, addrBytes.size)
+            reply[4 + addrBytes.size] = ((port ushr 8) and 0xFF).toByte()
+            reply[5 + addrBytes.size] = (port and 0xFF).toByte()
+            controlOut.write(reply)
+            controlOut.flush()
+
+            stats.onConnectionOpened(clientIp, "UDP")
+            stats.log(LogCategory.SOCKS5, "SOCKS5 UDP relay active (:$port)", clientIp)
+
+            var lastClientAddr: InetAddress? = null
+            var lastClientPort = -1
+            val pool = executor ?: return
+
+            val upstreamToClient = pool.submit {
+                val buf = ByteArray(65535)
+                while (running.get() && active.get()) {
+                    try {
+                        val packet = DatagramPacket(buf, buf.size)
+                        remoteSocket.receive(packet)
+                        val cAddr = lastClientAddr ?: continue
+                        val cPort = lastClientPort
+                        if (cPort <= 0) continue
+
+                        val srcAddr = packet.address ?: continue
+                        val srcBytes = srcAddr.address
+                        val srcAtyp: Byte = if (srcAddr is Inet6Address) 0x04 else 0x01
+                        val headerLen = 4 + srcBytes.size + 2
+                        val wrapped = ByteArray(headerLen + packet.length)
+                        wrapped[0] = 0x00
+                        wrapped[1] = 0x00
+                        wrapped[2] = 0x00
+                        wrapped[3] = srcAtyp
+                        System.arraycopy(srcBytes, 0, wrapped, 4, srcBytes.size)
+                        wrapped[4 + srcBytes.size] = ((packet.port ushr 8) and 0xFF).toByte()
+                        wrapped[5 + srcBytes.size] = (packet.port and 0xFF).toByte()
+                        System.arraycopy(packet.data, packet.offset, wrapped, headerLen, packet.length)
+
+                        clientRelay.send(DatagramPacket(wrapped, wrapped.size, cAddr, cPort))
+                        stats.addDownload(clientIp, packet.length.toLong())
+                    } catch (_: Exception) {
+                        if (!active.get()) break
+                    }
+                }
+            }
+
+            val clientToUpstream = pool.submit {
+                val buf = ByteArray(65535)
+                while (running.get() && active.get()) {
+                    try {
+                        val packet = DatagramPacket(buf, buf.size)
+                        clientRelay.receive(packet)
+                        if (packet.length < 7) continue
+                        val data = packet.data
+                        val off = packet.offset
+                        val frag = data[off + 2].toInt() and 0xFF
+                        if (frag != 0) continue
+
+                        if (killSwitchEnabled && !isVpnActive()) {
+                            onKillSwitchTriggered(true)
+                            continue
+                        }
+
+                        var idx = off + 4
+                        val dstAddr: InetAddress = when (data[off + 3].toInt() and 0xFF) {
+                            0x01 -> {
+                                if (packet.length < 10) continue
+                                val ip = data.copyOfRange(idx, idx + 4)
+                                idx += 4
+                                InetAddress.getByAddress(ip)
+                            }
+                            0x03 -> {
+                                val len = data[idx].toInt() and 0xFF
+                                idx += 1
+                                if (idx + len + 2 > off + packet.length) continue
+                                val domain = String(data, idx, len, StandardCharsets.UTF_8)
+                                idx += len
+                                if (vpnNet != null) {
+                                    try { vpnNet.getByName(domain) } catch (_: Exception) { InetAddress.getByName(domain) }
+                                } else {
+                                    InetAddress.getByName(domain)
+                                }
+                            }
+                            0x04 -> {
+                                if (packet.length < 22) continue
+                                val ip = data.copyOfRange(idx, idx + 16)
+                                idx += 16
+                                InetAddress.getByAddress(ip)
+                            }
+                            else -> continue
+                        }
+                        val dstPort = ((data[idx].toInt() and 0xFF) shl 8) or (data[idx + 1].toInt() and 0xFF)
+                        idx += 2
+                        val payloadLen = (off + packet.length) - idx
+                        if (payloadLen <= 0) continue
+
+                        lastClientAddr = packet.address
+                        lastClientPort = packet.port
+                        remoteSocket.send(DatagramPacket(data, idx, payloadLen, dstAddr, dstPort))
+                        stats.addUpload(clientIp, payloadLen.toLong())
+                    } catch (_: Exception) {
+                        if (!active.get()) break
+                    }
+                }
+            }
+
+            // Wait until TCP control channel closes
+            controlSocket.soTimeout = 0
+            try {
+                while (running.get() && controlIn.read() != -1) {
+                    // keep alive
+                }
+            } catch (_: Exception) {
+            } finally {
+                active.set(false)
+                upstreamToClient.cancel(true)
+                clientToUpstream.cancel(true)
+                stats.onConnectionClosed(clientIp)
+            }
+        } catch (_: Exception) {
+        } finally {
+            active.set(false)
+            try { clientRelay.close() } catch (_: Exception) {}
+            try { remoteSocket.close() } catch (_: Exception) {}
         }
     }
 
