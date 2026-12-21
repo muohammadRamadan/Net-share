@@ -1,0 +1,780 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.model.BridgeMode
+import com.example.model.BridgeRuntimeState
+import com.example.model.BridgeStatus
+import com.example.model.ProxyConfig
+import com.example.network.ByteFormat
+import com.example.ui.components.BroadcastOrb
+import com.example.ui.components.CopyableCredentialRow
+import com.example.ui.components.LtrText
+import com.example.ui.components.SectionHeader
+import com.example.ui.components.StatusPill
+import com.example.ui.components.ThroughputChart
+import com.example.ui.theme.MonoValueLarge
+import com.example.ui.theme.MonoValueSmall
+
+@Composable
+fun BroadcastScreen(
+    runtime: BridgeRuntimeState,
+    config: ProxyConfig,
+    hasWifiPermission: Boolean,
+    onRequestPermissions: () -> Unit,
+    onToggleBroadcast: () -> Unit,
+    onSelectMode: (BridgeMode) -> Unit,
+    onCopy: (label: String, value: String) -> Unit,
+    onRefresh: () -> Unit,
+    onOpenVpnSettings: () -> Unit,
+    onOpenGuide: () -> Unit,
+    onDismissError: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val isActive = runtime.status == BridgeStatus.ACTIVE
+    val vpnActive = runtime.vpnInfo.isVpnActive
+    var passwordVisible by remember { mutableStateOf(false) }
+
+    val displayHostIp = runtime.credentials.hostIp
+        ?.takeIf { it.isNotBlank() && it != "0.0.0.0" }
+        ?: runtime.vpnInfo.localShareIp
+        ?: "192.168.49.1"
+    val httpPort = if (isActive) runtime.activeHttpPort else config.httpPort
+    val socksPort = if (isActive) runtime.activeSocksPort else config.socksPort
+    val pacUrl = "http://$displayHostIp:$httpPort/proxy.pac"
+
+    Box(
+        contentAlignment = Alignment.TopCenter,
+        modifier = modifier.fillMaxSize(),
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 640.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Header Row
+            item {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = colorScheme.onBackground,
+                        )
+                        Text(
+                            text = stringResource(R.string.app_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.testTag("refresh_status_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = stringResource(R.string.cd_refresh),
+                            tint = colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            // Live VPN Status Banner
+            item {
+                VpnStatusBanner(
+                    vpnActive = vpnActive,
+                    interfaceName = runtime.vpnInfo.vpnInterfaceName,
+                    upstreamTransport = runtime.vpnInfo.upstreamTransport,
+                    killSwitchActive = config.killSwitchEnabled,
+                    onOpenVpnSettings = onOpenVpnSettings,
+                )
+            }
+
+            // Runtime Error Banner
+            item {
+                AnimatedVisibility(
+                    visible = !runtime.errorMessage.isNullOrBlank(),
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically(),
+                ) {
+                    Surface(
+                        color = colorScheme.errorContainer,
+                        shape = MaterialTheme.shapes.medium,
+                        border = BorderStroke(1.dp, colorScheme.error.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = colorScheme.error,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = runtime.errorMessage ?: "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = onDismissError) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "إغلاق",
+                                    tint = colorScheme.error,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Permission Banner (only shown if missing)
+            item {
+                AnimatedVisibility(
+                    visible = !hasWifiPermission && config.mode != BridgeMode.EXISTING_WIFI,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically(),
+                ) {
+                    Surface(
+                        color = colorScheme.secondaryContainer,
+                        shape = MaterialTheme.shapes.medium,
+                        border = BorderStroke(1.dp, colorScheme.secondary.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Security,
+                                    contentDescription = null,
+                                    tint = colorScheme.secondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.permission_required_title),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = colorScheme.onSecondaryContainer,
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = stringResource(R.string.permission_required_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = onRequestPermissions,
+                                modifier = Modifier.testTag("grant_permissions_button"),
+                            ) {
+                                Text(stringResource(R.string.permission_grant))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Hero Broadcast Orb Card
+            item {
+                Surface(
+                    color = colorScheme.surface,
+                    shape = MaterialTheme.shapes.extraLarge,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isActive) {
+                            (if (vpnActive) colorScheme.primary else colorScheme.tertiary).copy(alpha = 0.38f)
+                        } else {
+                            colorScheme.outlineVariant
+                        },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        if (isActive && vpnActive) colorScheme.primaryContainer.copy(alpha = 0.35f)
+                                        else if (isActive) colorScheme.tertiaryContainer.copy(alpha = 0.32f)
+                                        else colorScheme.surfaceContainerLow,
+                                        colorScheme.surface,
+                                    )
+                                )
+                            )
+                            .padding(vertical = 18.dp, horizontal = 16.dp),
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (isActive) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    StatusPill(
+                                        label = ByteFormat.formatUptime(runtime.telemetry.startedAtMs),
+                                        dotColor = if (vpnActive) colorScheme.primary else colorScheme.tertiary,
+                                        containerColor = colorScheme.surfaceContainer,
+                                        contentColor = colorScheme.onSurface,
+                                    )
+                                    if (runtime.httpServerRunning) {
+                                        StatusPill(
+                                            label = "HTTP :$httpPort",
+                                            dotColor = colorScheme.primary,
+                                            containerColor = colorScheme.surfaceContainer,
+                                            contentColor = colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    if (runtime.socksServerRunning) {
+                                        StatusPill(
+                                            label = "SOCKS5 :$socksPort",
+                                            dotColor = colorScheme.secondary,
+                                            containerColor = colorScheme.surfaceContainer,
+                                            contentColor = colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
+
+                            BroadcastOrb(
+                                status = runtime.status,
+                                isVpnActive = vpnActive,
+                                onClick = {
+                                    if (!hasWifiPermission && config.mode != BridgeMode.EXISTING_WIFI && !isActive) {
+                                        onRequestPermissions()
+                                    } else {
+                                        onToggleBroadcast()
+                                    }
+                                },
+                            )
+
+                            if (runtime.killSwitchTriggered) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                StatusPill(
+                                    label = "مفتاح الإيقاف نشط: تم حجب الاتصال",
+                                    dotColor = colorScheme.error,
+                                    containerColor = colorScheme.errorContainer,
+                                    contentColor = colorScheme.error,
+                                    icon = Icons.Rounded.WarningAmber,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Sharing Mode Selector
+            item {
+                SectionHeader(
+                    title = stringResource(R.string.mode_section_title),
+                    icon = Icons.Rounded.Router,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    ModeOptionCard(
+                        title = stringResource(R.string.mode_wifi_direct),
+                        subtitle = "مستقلة",
+                        icon = Icons.Rounded.WifiTethering,
+                        selected = config.mode == BridgeMode.WIFI_DIRECT,
+                        enabled = !isActive,
+                        onClick = { onSelectMode(BridgeMode.WIFI_DIRECT) },
+                        testTag = "mode_wifi_direct",
+                        modifier = Modifier.weight(1f),
+                    )
+                    ModeOptionCard(
+                        title = stringResource(R.string.mode_local_hotspot),
+                        subtitle = "محلية",
+                        icon = Icons.Rounded.Wifi,
+                        selected = config.mode == BridgeMode.LOCAL_HOTSPOT,
+                        enabled = !isActive,
+                        onClick = { onSelectMode(BridgeMode.LOCAL_HOTSPOT) },
+                        testTag = "mode_local_hotspot",
+                        modifier = Modifier.weight(1f),
+                    )
+                    ModeOptionCard(
+                        title = stringResource(R.string.mode_existing_wifi),
+                        subtitle = "راوتر/هوتسبوت",
+                        icon = Icons.Rounded.Lan,
+                        selected = config.mode == BridgeMode.EXISTING_WIFI,
+                        enabled = !isActive,
+                        onClick = { onSelectMode(BridgeMode.EXISTING_WIFI) },
+                        testTag = "mode_existing_wifi",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Credentials Card
+            item {
+                Surface(
+                    color = colorScheme.surface,
+                    shape = MaterialTheme.shapes.large,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(16.dp),
+                    ) {
+                        SectionHeader(
+                            title = stringResource(R.string.credentials_title),
+                            icon = Icons.Rounded.Key,
+                            trailing = {
+                                TextButton(
+                                    onClick = {
+                                        val full = buildString {
+                                            if (!runtime.credentials.ssid.isNullOrBlank()) {
+                                                append("SSID: ${runtime.credentials.ssid}\n")
+                                            }
+                                            if (!runtime.credentials.password.isNullOrBlank()) {
+                                                append("Password: ${runtime.credentials.password}\n")
+                                            }
+                                            append("Proxy Host: $displayHostIp\n")
+                                            append("HTTP Port: $httpPort\n")
+                                            if (config.socksEnabled) append("SOCKS5 Port: $socksPort\n")
+                                            append("PAC URL: $pacUrl")
+                                        }
+                                        onCopy("بيانات البث", full)
+                                    },
+                                    modifier = Modifier.testTag("copy_all_credentials_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(stringResource(R.string.credentials_copy_all))
+                                }
+                            },
+                        )
+
+                        if (!runtime.credentials.note.isNullOrBlank()) {
+                            Text(
+                                text = runtime.credentials.note,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        if (!runtime.credentials.ssid.isNullOrBlank()) {
+                            CopyableCredentialRow(
+                                label = stringResource(R.string.credentials_ssid),
+                                value = runtime.credentials.ssid,
+                                onCopy = { onCopy("SSID", runtime.credentials.ssid) },
+                                testTag = "copy_ssid_button",
+                            )
+                        }
+
+                        if (!runtime.credentials.password.isNullOrBlank()) {
+                            CopyableCredentialRow(
+                                label = stringResource(R.string.credentials_password),
+                                value = runtime.credentials.password,
+                                isSecret = true,
+                                secretVisible = passwordVisible,
+                                onToggleSecret = { passwordVisible = !passwordVisible },
+                                onCopy = { onCopy("كلمة المرور", runtime.credentials.password) },
+                                testTag = "copy_password_button",
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CopyableCredentialRow(
+                                label = stringResource(R.string.credentials_host_ip),
+                                value = displayHostIp,
+                                onCopy = { onCopy("IP", displayHostIp) },
+                                testTag = "copy_ip_button",
+                                modifier = Modifier.weight(1.45f),
+                            )
+                            CopyableCredentialRow(
+                                label = stringResource(R.string.credentials_http_port),
+                                value = httpPort.toString(),
+                                onCopy = { onCopy("المنفذ", httpPort.toString()) },
+                                testTag = "copy_http_port_button",
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        if (config.socksEnabled) {
+                            CopyableCredentialRow(
+                                label = stringResource(R.string.credentials_socks_port),
+                                value = "$displayHostIp:$socksPort",
+                                onCopy = { onCopy("SOCKS5", "$displayHostIp:$socksPort") },
+                                testTag = "copy_socks_button",
+                            )
+                        }
+
+                        CopyableCredentialRow(
+                            label = stringResource(R.string.credentials_pac_url),
+                            value = pacUrl,
+                            onCopy = { onCopy("PAC URL", pacUrl) },
+                            testTag = "copy_pac_url_button",
+                        )
+
+                        OutlinedButton(
+                            onClick = onOpenGuide,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("open_setup_guide_button"),
+                        ) {
+                            Text("شرح خطوات ربط الهاتف الثاني")
+                        }
+                    }
+                }
+            }
+
+            // Live Throughput Sparkline Card
+            item {
+                val telemetry = runtime.telemetry
+                Surface(
+                    color = colorScheme.surface,
+                    shape = MaterialTheme.shapes.large,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        SectionHeader(
+                            title = stringResource(R.string.stats_live_speed),
+                            icon = Icons.Rounded.Speed,
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        ThroughputChart(samples = telemetry.speedHistory)
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            MetricMiniCard(
+                                label = stringResource(R.string.stats_download),
+                                value = ByteFormat.formatSpeed(telemetry.downloadSpeedBps),
+                                subValue = ByteFormat.formatBytes(telemetry.totalDownloadBytes),
+                                accent = colorScheme.primary,
+                                icon = Icons.Rounded.ArrowDownward,
+                                modifier = Modifier.weight(1f),
+                            )
+                            MetricMiniCard(
+                                label = stringResource(R.string.stats_upload),
+                                value = ByteFormat.formatSpeed(telemetry.uploadSpeedBps),
+                                subValue = ByteFormat.formatBytes(telemetry.totalUploadBytes),
+                                accent = colorScheme.secondary,
+                                icon = Icons.Rounded.ArrowUpward,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            MetricMiniCard(
+                                label = stringResource(R.string.stats_connections),
+                                value = telemetry.activeConnections.toString(),
+                                subValue = "${telemetry.totalRequests} طلب",
+                                accent = colorScheme.onSurface,
+                                icon = Icons.Rounded.Devices,
+                                modifier = Modifier.weight(1f),
+                            )
+                            MetricMiniCard(
+                                label = stringResource(R.string.stats_total),
+                                value = ByteFormat.formatBytes(
+                                    telemetry.totalDownloadBytes + telemetry.totalUploadBytes
+                                ),
+                                subValue = runtime.vpnInfo.upstreamTransport,
+                                accent = if (vpnActive) colorScheme.primary else colorScheme.tertiary,
+                                icon = Icons.Rounded.Lan,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            item { Spacer(modifier = Modifier.height(16.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun VpnStatusBanner(
+    vpnActive: Boolean,
+    interfaceName: String?,
+    upstreamTransport: String,
+    killSwitchActive: Boolean,
+    onOpenVpnSettings: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val accent = if (vpnActive) colorScheme.primary else colorScheme.tertiary
+    val container = if (vpnActive) colorScheme.primaryContainer.copy(alpha = 0.45f)
+    else colorScheme.tertiaryContainer.copy(alpha = 0.5f)
+
+    Surface(
+        color = container,
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.16f)),
+            ) {
+                Icon(
+                    imageVector = if (vpnActive) Icons.Rounded.VerifiedUser else Icons.Rounded.Shield,
+                    contentDescription = stringResource(R.string.cd_vpn_icon),
+                    tint = accent,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (vpnActive) R.string.vpn_status_connected else R.string.vpn_status_disconnected
+                        ),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = accent,
+                    )
+                    if (!interfaceName.isNullOrBlank()) {
+                        LtrText(
+                            text = interfaceName,
+                            style = MonoValueSmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (killSwitchActive) {
+                        Text(
+                            text = "حماية التسريب",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Text(
+                    text = if (vpnActive) {
+                        "المصدر: $upstreamTransport — تمرير مشفّر جاهز"
+                    } else {
+                        stringResource(R.string.vpn_status_hint_inactive)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (!vpnActive) {
+                Button(
+                    onClick = onOpenVpnSettings,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accent,
+                        contentColor = colorScheme.onTertiary,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("open_vpn_settings_button"),
+                ) {
+                    Text("تفعيل", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeOptionCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val borderColor = if (selected) colorScheme.primary else colorScheme.outlineVariant
+    val bgColor = if (selected) colorScheme.primaryContainer.copy(alpha = 0.5f) else colorScheme.surface
+    val contentTint = if (selected) colorScheme.primary else colorScheme.onSurfaceVariant
+
+    Surface(
+        color = bgColor,
+        shape = MaterialTheme.shapes.medium,
+        border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor),
+        modifier = modifier
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(enabled = enabled, onClick = onClick)
+            .testTag(testTag),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (enabled) contentTint else contentTint.copy(alpha = 0.5f),
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                ),
+                color = if (selected) colorScheme.onSurface else colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MetricMiniCard(
+    label: String,
+    value: String,
+    subValue: String,
+    accent: Color,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Surface(
+        color = colorScheme.surfaceContainer,
+        shape = MaterialTheme.shapes.medium,
+        modifier = modifier,
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            LtrText(
+                text = value,
+                style = MonoValueLarge.copy(fontWeight = FontWeight.Bold),
+                color = colorScheme.onSurface,
+            )
+            Text(
+                text = subValue,
+                style = MaterialTheme.typography.labelSmall,
+                color = colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}

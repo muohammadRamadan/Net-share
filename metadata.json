@@ -1,0 +1,6 @@
+{
+  "name": "جسر VPN",
+  "description": "بث الإنترنت عبر الواي فاي من الهاتف مع تمرير الاتصال عبر VPN باستخدام خادم بروكسي HTTP و SOCKS5 محلي.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

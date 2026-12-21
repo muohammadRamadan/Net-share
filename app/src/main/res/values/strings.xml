@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">جسر VPN</string>
+    <string name="app_subtitle">مشاركة الإنترنت عبر VPN بالواي فاي</string>
+
+    <!-- Navigation -->
+    <string name="nav_broadcast">البث</string>
+    <string name="nav_devices">الأجهزة</string>
+    <string name="nav_settings">الإعدادات</string>
+
+    <!-- Notifications -->
+    <string name="notification_channel_name">خدمة بث VPN</string>
+    <string name="notification_channel_description">إشعار مستمر أثناء بث الإنترنت عبر بروكسي VPN المحلي</string>
+    <string name="notification_title_active">جسر VPN يعمل الآن</string>
+    <string name="notification_title_no_vpn">البث يعمل (بدون VPN نشط)</string>
+    <string name="notification_action_stop">إيقاف البث</string>
+    <string name="notification_content_format">البروكسي: %1$s | الأجهزة: %2$d</string>
+
+    <!-- Broadcast Screen -->
+    <string name="vpn_status_connected">VPN متصل</string>
+    <string name="vpn_status_disconnected">VPN غير متصل</string>
+    <string name="vpn_status_hint_active">سيُمرَّر اتصال الهاتف الثاني عبر نفق VPN تلقائياً</string>
+    <string name="vpn_status_hint_inactive">شغّل تطبيق VPN على هذا الهاتف أولاً لحماية البث</string>
+    <string name="broadcast_idle">جاهز للبث</string>
+    <string name="broadcast_starting">جارٍ التشغيل…</string>
+    <string name="broadcast_active">البث نشط</string>
+    <string name="broadcast_active_no_vpn">البث نشط (تنبيه: لا يوجد VPN)</string>
+    <string name="broadcast_stopping">جارٍ الإيقاف…</string>
+    <string name="action_start_broadcast">تشغيل البث</string>
+    <string name="action_stop_broadcast">إيقاف البث</string>
+
+    <!-- Sharing Modes -->
+    <string name="mode_section_title">طريقة بث الواي فاي</string>
+    <string name="mode_wifi_direct">واي فاي مباشر</string>
+    <string name="mode_wifi_direct_desc">ينشئ شبكة جديدة مستقلة (موصى به)</string>
+    <string name="mode_local_hotspot">نقطة محلية</string>
+    <string name="mode_local_hotspot_desc">نقطة اتصال Android بدون فصل البيانات</string>
+    <string name="mode_existing_wifi">الشبكة الحالية</string>
+    <string name="mode_existing_wifi_desc">عبر نقطة الاتصال العادية أو نفس الراوتر</string>
+
+    <!-- Credentials Card -->
+    <string name="credentials_title">بيانات ربط الهاتف الثاني</string>
+    <string name="credentials_ssid">اسم الشبكة (SSID)</string>
+    <string name="credentials_password">كلمة المرور</string>
+    <string name="credentials_host_ip">عنوان البروكسي (IP)</string>
+    <string name="credentials_http_port">منفذ HTTP</string>
+    <string name="credentials_socks_port">منفذ SOCKS5</string>
+    <string name="credentials_pac_url">رابط التهيئة التلقائية (PAC)</string>
+    <string name="credentials_copy_all">نسخ الكل</string>
+    <string name="copied_snackbar">تم النسخ: %1$s</string>
+    <string name="reveal_password">إظهار كلمة المرور</string>
+    <string name="hide_password">إخفاء كلمة المرور</string>
+
+    <!-- Telemetry & Stats -->
+    <string name="stats_download">تنزيل</string>
+    <string name="stats_upload">رفع</string>
+    <string name="stats_connections">اتصالات</string>
+    <string name="stats_total">الإجمالي</string>
+    <string name="stats_live_speed">سرعة التدفق المباشرة</string>
+
+    <!-- Devices & Logs -->
+    <string name="devices_tab_clients">الأجهزة المتصلة</string>
+    <string name="devices_tab_logs">سجل الاتصالات</string>
+    <string name="devices_empty_title">لا توجد أجهزة متصلة بعد</string>
+    <string name="devices_empty_desc">اربط الهاتف الثاني بالواي فاي وأدخل عنوان البروكسي والمنفذ ليظهر هنا فور بدء التصفح</string>
+    <string name="logs_empty_title">السجل فارغ</string>
+    <string name="logs_empty_desc">ستظهر هنا طلبات HTTP و HTTPS و SOCKS5 وحالة الخادم لحظياً</string>
+    <string name="logs_clear">مسح السجل</string>
+    <string name="filter_all">الكل</string>
+    <string name="filter_https">HTTPS</string>
+    <string name="filter_http">HTTP</string>
+    <string name="filter_socks">SOCKS5</string>
+    <string name="filter_errors">أخطاء</string>
+
+    <!-- Settings & Guide -->
+    <string name="settings_guide_title">خطوات ربط الهاتف الثاني</string>
+    <string name="settings_proxy_title">إعدادات خادم البروكسي</string>
+    <string name="settings_security_title">الأمان والحماية</string>
+    <string name="settings_appearance_title">المظهر</string>
+    <string name="settings_http_port">منفذ خادم HTTP / HTTPS</string>
+    <string name="settings_socks_enabled">تفعيل خادم SOCKS5</string>
+    <string name="settings_socks_enabled_desc">يدعم التطبيقات التي تستخدم بروكسي SOCKS5</string>
+    <string name="settings_socks_port">منفذ خادم SOCKS5</string>
+    <string name="settings_kill_switch">مفتاح الإيقاف عند انقطاع VPN</string>
+    <string name="settings_kill_switch_desc">يمنع تمرير البيانات إذا توقف اتصال VPN لتفادي التسريب</string>
+    <string name="settings_auth_enabled">حماية البروكسي بكلمة مرور</string>
+    <string name="settings_auth_enabled_desc">يطلب اسم مستخدم وكلمة مرور من الأجهزة المتصلة</string>
+    <string name="settings_auth_username">اسم المستخدم</string>
+    <string name="settings_auth_password">كلمة مرور البروكسي</string>
+    <string name="settings_dark_theme">الوضع الداكن</string>
+    <string name="settings_save">حفظ الإعدادات</string>
+    <string name="settings_saved_snackbar">تم حفظ الإعدادات</string>
+    <string name="settings_self_test">اختبار الخادم والاتصال</string>
+    <string name="settings_self_test_desc">يتحقق فعلياً من استجابة البروكسي واكتشاف VPN</string>
+    <string name="settings_self_test_running">جارٍ الفحص…</string>
+    <string name="open_vpn_settings">إعدادات VPN بالنظام</string>
+    <string name="open_wifi_settings">إعدادات الواي فاي</string>
+
+    <!-- Permissions -->
+    <string name="permission_required_title">أذونات مطلوبة للبث</string>
+    <string name="permission_required_desc">يحتاج التطبيق لإذن الأجهزة القريبة (Wi-Fi) وإشعارات التشغيل لإنشاء شبكة واي فاي مباشرة وإبقاء البث نشطاً.</string>
+    <string name="permission_grant">منح الأذونات</string>
+
+    <!-- Content descriptions -->
+    <string name="cd_broadcast_button">تشغيل أو إيقاف البث</string>
+    <string name="cd_copy">نسخ</string>
+    <string name="cd_vpn_icon">حالة اتصال VPN</string>
+    <string name="cd_refresh">تحديث</string>
+</resources>
