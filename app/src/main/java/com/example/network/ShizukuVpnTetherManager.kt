@@ -55,6 +55,10 @@ class ShizukuVpnTetherManager(
     private var preferTestNetworksSet = false
     private var apexClassLoader: ClassLoader? = null
     private var testNetworkKeepAliveCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var shizukuConnProxy: Any? = null
+    private var shizukuKeepAliveRequest: Any? = null
+    private var keepAliveThread: android.os.HandlerThread? = null
+    private var keepAliveBinder: IBinder? = null
     private var activeTestNetwork: android.net.Network? = null
     private var keepAliveStatus: String = "pending"
     private var lastPreferDetail: String = ""
@@ -334,13 +338,14 @@ class ShizukuVpnTetherManager(
                 lower.contains("mcurrentupstreamifaceset") ||
                 lower.contains("prefertest") ||
                 lower.contains("mprefertest") ||
+                lower.contains("testnetwork") ||
                 lower.contains("upstreamwanted") ||
-                lower.contains("tethered:") ||
+                lower.contains("tetheredstate") ||
                 lower.contains("swlan") ||
                 lower.contains("ap0")
             ) {
-                lines.add(line.take(100))
-                if (lines.size >= 5) break
+                lines.add(line.take(110))
+                if (lines.size >= 6) break
             }
         }
         return lines.joinToString("\n")
@@ -353,8 +358,10 @@ class ShizukuVpnTetherManager(
     fun queryLiveDiagnosticSnapshot(txRxLine: String? = null): String {
         val iface = activeInterfaceName ?: return baseIfaceNote.orEmpty()
         val upstream = queryTetherUpstream()
+        val netId = activeTestNetwork?.toString()?.trim().orEmpty()
+        val grepPattern = if (netId.isNotBlank()) "$iface|\\[$netId |TRANSPORT_TEST|PreferTest" else "$iface|TRANSPORT_TEST|PreferTest"
         val connTest = runShizukuShell(
-            "dumpsys connectivity | grep -i -E '$iface|TRANSPORT_TEST|PreferTest' | head -n 5"
+            "dumpsys connectivity | grep -i -E '$grepPattern' | head -n 5"
         ).orEmpty().trim()
         val ipInfo = runShizukuShell(
             "ip addr show $iface 2>/dev/null | head -n 4; ip route show table all 2>/dev/null | grep -E '$iface|swlan|ap0' | head -n 5"
@@ -423,42 +430,177 @@ class ShizukuVpnTetherManager(
         }
     }
 
+    @SuppressLint("PrivateApi")
     private fun registerTestNetworkKeepAlive() {
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: run {
-            keepAliveStatus = "noCM"
-            return
-        }
         unregisterTestNetworkKeepAlive()
-        val cb = object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: android.net.Network) {
-                keepAliveStatus = "onAvailable($network)"
-                stats.log(LogCategory.SYSTEM, "تم تثبيت شبكة الاختبار (keep-alive: $network)")
+        try {
+            val connRaw = SystemServiceHelper.getSystemService(Context.CONNECTIVITY_SERVICE)
+                ?: run {
+                    keepAliveStatus = "noConnBinder"
+                    return
+                }
+            val connWrapped = ShizukuBinderWrapper(connRaw)
+            val connDesc = safeInterfaceDescriptor(connRaw) ?: "android.net.IConnectivityManager"
+            val iConnStub = loadFrameworkClass("${connDesc}\$Stub")
+                ?: loadFrameworkClass("android.net.IConnectivityManager\$Stub")
+                ?: run {
+                    keepAliveStatus = "noIConnStub"
+                    return
+                }
+            val iConn = iConnStub.getMethod("asInterface", IBinder::class.java).invoke(null, connWrapped)
+                ?: run {
+                    keepAliveStatus = "noIConn"
+                    return
+                }
+            shizukuConnProxy = iConn
+
+            val nc = buildTestNetworkCapabilities() ?: run {
+                keepAliveStatus = "noNC"
+                return
             }
 
-            override fun onLost(network: android.net.Network) {
-                keepAliveStatus = "onLost($network)"
-                stats.log(LogCategory.ERROR, "فُقدت شبكة الاختبار ($network)")
+            val ht = android.os.HandlerThread("vpn-bridge-test-keepalive").apply { start() }
+            keepAliveThread = ht
+            val messenger = android.os.Messenger(
+                android.os.Handler(ht.looper) { msg ->
+                    keepAliveStatus = "shizuku:cb=${msg.what}"
+                    true
+                }
+            )
+            val token = Binder()
+            keepAliveBinder = token
+
+            val allReqMethods = collectAllMethods(iConn.javaClass).filter { it.name == "requestNetwork" }
+            var lastErr: Throwable? = null
+            var result: Any? = null
+            var usedSig = ""
+
+            for (m in allReqMethods.sortedByDescending { it.parameterTypes.size }) {
+                m.isAccessible = true
+                val p = m.parameterTypes
+                val args = buildRequestNetworkArgs(p, nc, messenger, token) ?: continue
+                try {
+                    result = m.invoke(iConn, *args)
+                    usedSig = "${p.size}p"
+                    break
+                } catch (t: Throwable) {
+                    lastErr = t.cause ?: t
+                }
             }
-        }
-        try {
-            val builder = android.net.NetworkRequest.Builder()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                builder.clearCapabilities()
+
+            if (result != null) {
+                shizukuKeepAliveRequest = result
+                keepAliveStatus = "shizuku:ok($usedSig)"
+                stats.log(LogCategory.SYSTEM, "تم تثبيت شبكة الاختبار عبر Shizuku ($usedSig)")
+            } else if (lastErr != null) {
+                keepAliveStatus = "shizukuErr:${lastErr.javaClass.simpleName}:${lastErr.message?.take(70)}"
+                stats.log(LogCategory.ERROR, "فشل keep-alive عبر Shizuku: ${lastErr.message}")
             } else {
-                builder.removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                builder.removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                val sigs = allReqMethods.joinToString("; ") { m ->
+                    "${m.parameterTypes.joinToString(",") { it.simpleName }}"
+                }.ifBlank { "none" }
+                keepAliveStatus = "noMatch[$sigs]".take(100)
             }
-            builder.addTransportType(7) // NetworkCapabilities.TRANSPORT_TEST
-            cm.requestNetwork(builder.build(), cb)
-            testNetworkKeepAliveCallback = cb
-            keepAliveStatus = "requested"
         } catch (t: Throwable) {
-            keepAliveStatus = "err:${t.javaClass.simpleName}:${t.message?.take(60)}"
-            stats.log(LogCategory.ERROR, "تنبيه keep-alive: ${t.message}")
+            val e = t.cause ?: t
+            keepAliveStatus = "err:${e.javaClass.simpleName}:${e.message?.take(60)}"
+            stats.log(LogCategory.ERROR, "تنبيه keep-alive: ${e.message}")
+        }
+    }
+
+    private fun buildTestNetworkCapabilities(): android.net.NetworkCapabilities? {
+        return try {
+            val req = android.net.NetworkRequest.Builder().apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    clearCapabilities()
+                } else {
+                    removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                }
+                addTransportType(7) // TRANSPORT_TEST
+            }.build()
+            val getter = req.javaClass.methods.firstOrNull {
+                it.name == "getNetworkCapabilities" && it.parameterTypes.isEmpty()
+            }
+            val nc = (getter?.invoke(req) as? android.net.NetworkCapabilities)
+                ?: req.javaClass.fields.firstOrNull { it.name == "networkCapabilities" }
+                    ?.get(req) as? android.net.NetworkCapabilities
+            if (nc != null) {
+                return nc
+            }
+            // Fallback: instantiate NetworkCapabilities directly
+            val direct = android.net.NetworkCapabilities::class.java.getDeclaredConstructor().newInstance()
+            direct.javaClass.getMethod("clearAll").invoke(direct)
+            direct.javaClass.getMethod("addTransportType", Int::class.javaPrimitiveType).invoke(direct, 7)
+            direct
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun buildRequestNetworkArgs(
+        p: Array<Class<*>>,
+        nc: android.net.NetworkCapabilities,
+        messenger: android.os.Messenger,
+        token: IBinder,
+    ): Array<Any?>? {
+        val intT = Int::class.javaPrimitiveType
+        val ncT = android.net.NetworkCapabilities::class.java
+        val msgT = android.os.Messenger::class.java
+        val ibT = IBinder::class.java
+        val strT = String::class.java
+        return when {
+            // Android 12–17: (int uid, NetworkCapabilities, int reqId, Messenger, int timeoutMs, IBinder, int legacy, int callbackFlags, String callingPkg, String attributionTag)
+            p.size == 10 && p[0] == intT && p[1] == ncT && p[2] == intT && p[3] == msgT &&
+                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == intT && p[8] == strT && p[9] == strT ->
+                arrayOf(2000, nc, 0, messenger, 0, token, -1, 0, "com.android.shell", null)
+            // 9-arg: (int uid, NetworkCapabilities, int reqId, Messenger, int timeoutMs, IBinder, int legacy, int callbackFlags, String callingPkg)
+            p.size == 9 && p[0] == intT && p[1] == ncT && p[2] == intT && p[3] == msgT &&
+                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == intT && p[8] == strT ->
+                arrayOf(2000, nc, 0, messenger, 0, token, -1, 0, "com.android.shell")
+            // 8-arg: (int uid, NetworkCapabilities, int reqId, Messenger, int timeoutMs, IBinder, int legacy, String callingPkg)
+            p.size == 8 && p[0] == intT && p[1] == ncT && p[2] == intT && p[3] == msgT &&
+                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == strT ->
+                arrayOf(2000, nc, 0, messenger, 0, token, -1, "com.android.shell")
+            // 7-arg: (int uid, NetworkCapabilities, int reqId, Messenger, int timeoutMs, IBinder, int legacy)
+            p.size == 7 && p[0] == intT && p[1] == ncT && p[2] == intT && p[3] == msgT &&
+                p[4] == intT && p[5] == ibT && p[6] == intT ->
+                arrayOf(2000, nc, 0, messenger, 0, token, -1)
+            // Android 11: (NetworkCapabilities, Messenger, int timeoutSec, IBinder, int legacy)
+            p.size == 5 && p[0] == ncT && p[1] == msgT && p[2] == intT && p[3] == ibT && p[4] == intT ->
+                arrayOf(nc, messenger, 0, token, -1)
+            // Android 12+ with callingPkg, no uid: (NetworkCapabilities, Messenger, int timeoutMs, IBinder, int legacy, String callingPkg)
+            p.size == 6 && p[0] == ncT && p[1] == msgT && p[2] == intT && p[3] == ibT && p[4] == intT && p[5] == strT ->
+                arrayOf(nc, messenger, 0, token, -1, "com.android.shell")
+            // Android 12+ with callingPkg + attributionTag
+            p.size == 7 && p[0] == ncT && p[1] == msgT && p[2] == intT && p[3] == ibT && p[4] == intT && p[5] == strT && p[6] == strT ->
+                arrayOf(nc, messenger, 0, token, -1, "com.android.shell", null)
+            else -> null
         }
     }
 
     private fun unregisterTestNetworkKeepAlive() {
+        val req = shizukuKeepAliveRequest
+        val iConn = shizukuConnProxy
+        shizukuKeepAliveRequest = null
+        shizukuConnProxy = null
+        keepAliveBinder = null
+        if (req != null && iConn != null) {
+            try {
+                val rel = collectAllMethods(iConn.javaClass).firstOrNull {
+                    it.name == "releaseNetworkRequest" && it.parameterTypes.size == 1
+                }
+                rel?.isAccessible = true
+                rel?.invoke(iConn, req)
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            keepAliveThread?.quitSafely()
+        } catch (_: Throwable) {
+        }
+        keepAliveThread = null
+
         val cb = testNetworkKeepAliveCallback ?: return
         testNetworkKeepAliveCallback = null
         try {
