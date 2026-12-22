@@ -322,20 +322,32 @@ class VpnBridgeService : Service() {
     private fun startTelemetryLoop() {
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch {
+            var tick = 0
+            var cachedUpstream = ""
             while (isActive && isBroadcasting) {
                 val info = vpnMonitor.refresh()
                 val snapshot = stats.sampleAndSnapshot()
                 val tunStats = if (isShizukuSession) shizukuTether?.getTunnelStats() else null
+                if (isShizukuSession && tick % 5 == 0) {
+                    cachedUpstream = shizukuTether?.queryTetherUpstream().orEmpty()
+                }
+                tick++
                 BridgeStateHolder.update { current ->
                     val resolvedHost = current.credentials.hostIp
                         ?.takeIf { it.isNotBlank() && it != "0.0.0.0" }
                         ?: info.localShareIp
                         ?: current.credentials.hostIp
                     val updatedNote = if (isShizukuSession && shizukuBaseNote != null) {
-                        if (tunStats != null && (tunStats.first > 0L || tunStats.second > 0L)) {
-                            "${shizukuBaseNote}\nحركة النفق: ↑ ${com.example.network.ByteFormat.formatBytes(tunStats.first)} / ↓ ${com.example.network.ByteFormat.formatBytes(tunStats.second)}"
-                        } else {
-                            shizukuBaseNote
+                        buildString {
+                            append(shizukuBaseNote)
+                            if (cachedUpstream.isNotBlank() && !shizukuBaseNote!!.contains(cachedUpstream)) {
+                                append("\nالمنبع الفعلي: $cachedUpstream")
+                            }
+                            if (tunStats != null) {
+                                append(
+                                    "\nحركة النفق: ↑ ${com.example.network.ByteFormat.formatBytes(tunStats.first)} / ↓ ${com.example.network.ByteFormat.formatBytes(tunStats.second)}"
+                                )
+                            }
                         }
                     } else {
                         current.credentials.note

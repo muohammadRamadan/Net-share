@@ -54,6 +54,8 @@ class ShizukuVpnTetherManager(
     private var tunnelThread: Thread? = null
     private var preferTestNetworksSet = false
     private var apexClassLoader: ClassLoader? = null
+    private var testNetworkKeepAliveCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var baseIfaceNote: String? = null
 
     val isRunning: Boolean
         get() = running.get()
@@ -191,11 +193,14 @@ class ShizukuVpnTetherManager(
                 start()
             }
 
-            // 5. Verify Android actually registered ifaceName as a TRANSPORT_TEST network
+            // 5. Register keep-alive NetworkRequest for TRANSPORT_TEST so Android never drops it
+            registerTestNetworkKeepAlive()
+
+            // 6. Verify Android actually registered ifaceName as a TRANSPORT_TEST network
             val testNetState = verifyTestNetworkRegistered(ifaceName)
             stats.log(LogCategory.SYSTEM, "حالة شبكة الاختبار: $testNetState")
 
-            // 6. Prefer test networks for Android's native Mobile Hotspot (SoftAP) and verify result code
+            // 7. Prefer test networks for Android's native Mobile Hotspot (SoftAP) and verify result code
             val (tetheringEnabled, tetherDetail) = setPreferTestNetworks(true)
             val warningMsg: String?
             val statusNote: String
@@ -204,30 +209,42 @@ class ShizukuVpnTetherManager(
                 statusNote = "النفق: $ifaceName ($testNetState)\nتحويل المسار: فشل ($tetherDetail)"
                 stats.log(LogCategory.ERROR, warningMsg)
             } else {
-                // 7. Automatically restart Wi-Fi Hotspot so UpstreamNetworkMonitor re-elects testtun!
+                // 8. Automatically restart Wi-Fi Hotspot so UpstreamNetworkMonitor re-elects testtun!
                 val (restarted, restartDetail) = restartWifiHotspotViaShizuku()
-                warningMsg = if (!restarted) {
-                    "تم تفعيل تحويل المسار ($tetherDetail)، لكن لم نتمكن من إعادة تشغيل نقطة الاتصال تلقائياً ($restartDetail) — أطفئ نقطة الاتصال ثم أعد تشغيلها يدوياً."
-                } else {
-                    null
+                if (restarted) {
+                    try {
+                        Thread.sleep(1_200L)
+                    } catch (_: InterruptedException) {
+                    }
+                }
+                val upstreamInfo = queryTetherUpstream()
+                val upstreamMatchesTun = upstreamInfo.contains(ifaceName, ignoreCase = true)
+                warningMsg = when {
+                    !restarted ->
+                        "تم تفعيل تحويل المسار ($tetherDetail)، لكن لم نتمكن من إعادة تشغيل نقطة الاتصال تلقائياً ($restartDetail) — أطفئ نقطة الاتصال ثم أعد تشغيلها يدوياً."
+                    upstreamInfo.isNotBlank() && !upstreamMatchesTun ->
+                        "المنبع الفعلي لنقطة الاتصال ما زال غير النفق ($upstreamInfo). قد يمنع نظام الجهاز تمرير نقطة الاتصال عبر شبكة اختبار."
+                    else -> null
                 }
                 statusNote = buildString {
                     appendLine("النفق: $ifaceName ($testNetState)")
                     appendLine("تحويل المسار: $tetherDetail")
-                    append(
-                        if (restarted) {
-                            "نقطة الاتصال: أُعيد تشغيلها تلقائياً ($restartDetail)"
-                        } else {
-                            "نقطة الاتصال: أطفئها وشغّلها يدوياً ($restartDetail)"
-                        }
+                    appendLine(
+                        if (restarted) "نقطة الاتصال: أُعيد تشغيلها ($restartDetail)"
+                        else "نقطة الاتصال: أعد تشغيلها يدوياً ($restartDetail)"
                     )
+                    if (upstreamInfo.isNotBlank()) {
+                        append("المنبع الفعلي: $upstreamInfo")
+                    } else {
+                        append("المنبع الفعلي: غير متاح")
+                    }
                 }
                 stats.log(
                     if (restarted) LogCategory.SYSTEM else LogCategory.ERROR,
-                    if (restarted) "تمت إعادة تشغيل نقطة الاتصال تلقائياً ($restartDetail)"
-                    else "تعذرت إعادة تشغيل نقطة الاتصال تلقائياً ($restartDetail) — أعد تشغيلها يدوياً",
+                    "تشخيص نقطة الاتصال — $tetherDetail | $restartDetail | upstream=$upstreamInfo",
                 )
             }
+            baseIfaceNote = statusNote
 
             Result.success(
                 ShizukuStartResult(
@@ -266,8 +283,85 @@ class ShizukuVpnTetherManager(
         }
     }
 
+    /**
+     * Reads active tethering upstream & preferTestNetworks status via Shizuku shell `dumpsys tethering`.
+     */
+    fun queryTetherUpstream(): String {
+        val output = runShizukuShell("dumpsys tethering") ?: return ""
+        var upstreamLine = ""
+        var preferLine = ""
+        for (raw in output.lineSequence()) {
+            val line = raw.trim()
+            if (upstreamLine.isEmpty() &&
+                (line.contains("Current upstream", ignoreCase = true) ||
+                    line.contains("upstream interface", ignoreCase = true) ||
+                    line.contains("mCurrentUpstreamIfaceSet", ignoreCase = true))
+            ) {
+                upstreamLine = line.take(90)
+            }
+            if (preferLine.isEmpty() && line.contains("PreferTest", ignoreCase = true)) {
+                preferLine = line.take(60)
+            }
+        }
+        return listOf(upstreamLine, preferLine).filter { it.isNotBlank() }.joinToString(" | ")
+    }
+
+    private fun runShizukuShell(command: String): String? {
+        return try {
+            val m = rikka.shizuku.Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java,
+            )
+            m.isAccessible = true
+            val proc = m.invoke(null, arrayOf("sh", "-c", command), null, null) as? Process ?: return null
+            val out = proc.inputStream.bufferedReader().readText()
+            proc.waitFor()
+            out
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun registerTestNetworkKeepAlive() {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+        unregisterTestNetworkKeepAlive()
+        val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                stats.log(LogCategory.SYSTEM, "تم تثبيت شبكة الاختبار (keep-alive)")
+            }
+        }
+        try {
+            val builder = android.net.NetworkRequest.Builder()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.clearCapabilities()
+            } else {
+                builder.removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                builder.removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }
+            builder.addTransportType(7) // NetworkCapabilities.TRANSPORT_TEST
+            cm.requestNetwork(builder.build(), cb)
+            testNetworkKeepAliveCallback = cb
+        } catch (t: Throwable) {
+            stats.log(LogCategory.ERROR, "تنبيه keep-alive: ${t.message}")
+        }
+    }
+
+    private fun unregisterTestNetworkKeepAlive() {
+        val cb = testNetworkKeepAliveCallback ?: return
+        testNetworkKeepAliveCallback = null
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun stop() {
         running.set(false)
+        unregisterTestNetworkKeepAlive()
+        baseIfaceNote = null
 
         if (preferTestNetworksSet) {
             try {
