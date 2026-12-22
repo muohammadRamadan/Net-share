@@ -1134,8 +1134,9 @@ private fun ShizukuSetupCard(
                 ) {
                     LtrText(
                         text = statusNote,
-                        style = MonoValueSmall,
+                        style = MonoValueSmall.copy(lineHeight = MonoValueSmall.fontSize * 1.35f),
                         color = colorScheme.onSurface,
+                        maxLines = Int.MAX_VALUE,
                     )
                     TextButton(
                         onClick = { onCopyDiagnostics(statusNote) },

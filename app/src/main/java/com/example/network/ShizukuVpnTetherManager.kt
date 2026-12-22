@@ -55,6 +55,7 @@ class ShizukuVpnTetherManager(
     private var preferTestNetworksSet = false
     private var apexClassLoader: ClassLoader? = null
     private var testNetworkKeepAliveCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var activeTestNetwork: android.net.Network? = null
     private var keepAliveStatus: String = "pending"
     private var lastPreferDetail: String = ""
     private var lastRestartDetail: String = ""
@@ -226,8 +227,9 @@ class ShizukuVpnTetherManager(
                 val (restarted, restartDetail) = restartWifiHotspotViaShizuku()
                 lastRestartDetail = restartDetail
 
-                // Poll up to ~5s for Android SoftAP to finish electing an upstream (instead of failing at [] after 1.2s)
+                // Poll up to ~5s for Android SoftAP to finish electing an upstream
                 var upstreamInfo = ""
+                var reasserted = false
                 if (restarted) {
                     repeat(6) { attempt ->
                         try {
@@ -235,12 +237,20 @@ class ShizukuVpnTetherManager(
                         } catch (_: InterruptedException) {
                         }
                         upstreamInfo = queryTetherUpstream()
+                        if (upstreamInfo.contains(ifaceName, ignoreCase = true)) {
+                            return@repeat
+                        }
                         val hasConcreteUpstream = upstreamInfo.isNotBlank() &&
                             !upstreamInfo.contains(": []") &&
                             !upstreamInfo.contains("=null") &&
                             (upstreamInfo.contains("Current upstream", ignoreCase = true) ||
                                 upstreamInfo.contains("upstream", ignoreCase = true))
-                        if (upstreamInfo.contains(ifaceName, ignoreCase = true) || hasConcreteUpstream) {
+                        if (hasConcreteUpstream && !reasserted) {
+                            // Some Android 13–17 builds reset preferTestNetworks during stopTethering; re-assert once
+                            val (_, reDetail) = setPreferTestNetworks(true)
+                            lastPreferDetail = "$tetherDetail -> re:$reDetail"
+                            reasserted = true
+                        } else if (hasConcreteUpstream) {
                             return@repeat
                         }
                     }
@@ -485,24 +495,33 @@ class ShizukuVpnTetherManager(
 
         val mgr = testNetworkManagerProxy
         val binder = serviceBinder
-        if (mgr != null && binder != null) {
+        val net = activeTestNetwork
+        if (mgr != null) {
             try {
                 val teardown = collectAllMethods(mgr.javaClass).firstOrNull {
                     it.name == "teardownTestNetwork" && it.parameterTypes.size == 1
                 }
-                teardown?.isAccessible = true
-                teardown?.invoke(mgr, activeInterfaceName ?: binder)
-            } catch (_: Throwable) {
-                try {
-                    val teardown = collectAllMethods(mgr.javaClass).firstOrNull {
-                        it.name == "teardownTestNetwork" && it.parameterTypes.size == 1
+                if (teardown != null) {
+                    teardown.isAccessible = true
+                    val param = teardown.parameterTypes[0]
+                    when {
+                        param == Int::class.javaPrimitiveType || param == Int::class.java -> {
+                            val netId = try {
+                                net?.javaClass?.getMethod("getNetId")?.invoke(net) as? Int
+                            } catch (_: Throwable) {
+                                null
+                            } ?: net?.toString()?.toIntOrNull()
+                            if (netId != null) teardown.invoke(mgr, netId)
+                        }
+                        param.name == "android.net.Network" && net != null -> teardown.invoke(mgr, net)
+                        param == String::class.java && activeInterfaceName != null -> teardown.invoke(mgr, activeInterfaceName)
+                        binder != null -> teardown.invoke(mgr, binder)
                     }
-                    teardown?.isAccessible = true
-                    teardown?.invoke(mgr, binder)
-                } catch (_: Throwable) {
                 }
+            } catch (_: Throwable) {
             }
         }
+        activeTestNetwork = null
 
         try {
             tunPfd?.close()
@@ -644,9 +663,11 @@ class ShizukuVpnTetherManager(
                     if (!caps.hasTransport(7)) continue // TRANSPORT_TEST
                     val lp = cm.getLinkProperties(net)
                     if (lp?.interfaceName == ifaceName) {
+                        activeTestNetwork = net
                         val hasNet = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
                         val hasVal = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                        return "مسجّلة (IN=$hasNet,VAL=$hasVal)"
+                        val hasTrust = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+                        return "net=$net IN=$hasNet VAL=$hasVal TR=$hasTrust"
                     }
                 }
             } catch (_: Throwable) {
