@@ -153,6 +153,8 @@ fun BroadcastScreen(
         ) {
             // Header Row
             item {
+                val devName = stringResource(R.string.dev_name)
+                val devPhone = stringResource(R.string.dev_phone)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
@@ -168,6 +170,25 @@ fun BroadcastScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onSurfaceVariant,
                         )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Column(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onCopy("رقم المطور", devPhone) }
+                                .padding(vertical = 1.dp)
+                                .testTag("header_dev_credit"),
+                        ) {
+                            LtrText(
+                                text = devName,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = colorScheme.primary.copy(alpha = 0.9f),
+                            )
+                            LtrText(
+                                text = devPhone,
+                                style = MonoValueSmall.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize),
+                                color = colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onRefresh,

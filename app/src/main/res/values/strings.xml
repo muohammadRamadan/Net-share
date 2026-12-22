@@ -127,4 +127,13 @@
     <string name="cd_copy">نسخ</string>
     <string name="cd_vpn_icon">حالة اتصال VPN</string>
     <string name="cd_refresh">تحديث</string>
+
+    <!-- Developer info -->
+    <string name="dev_card_title">المطور والتواصل</string>
+    <string name="dev_name">Dev: Mohammad Ramadan</string>
+    <string name="dev_phone">+963997766978</string>
+    <string name="dev_facebook">فيسبوك</string>
+    <string name="dev_whatsapp">واتساب</string>
+    <string name="dev_facebook_url">https://www.facebook.com/share/196gW15ZUy/</string>
+    <string name="dev_whatsapp_url">https://wa.me/963997766978</string>
 </resources>
