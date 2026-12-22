@@ -7,6 +7,8 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -71,3 +73,25 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk VPNBridge.apk
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="جسر VPN ${TAG}"
+            EXTRA_FLAG=""
+          else
+            TAG="latest"
+            TITLE="جسر VPN (أحدث إصدار)"
+            EXTRA_FLAG="--latest"
+          fi
+          NOTES="تطبيق جسر VPN لمشاركة الإنترنت عبر VPN مع نقطة اتصال الهاتف بدون بروكسي (عبر Shizuku) — آخر تحديث من البناء #${{ github.run_number }}."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" VPNBridge.apk --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" $EXTRA_FLAG
+          else
+            gh release create "$TAG" VPNBridge.apk --title "$TITLE" --notes "$NOTES" $EXTRA_FLAG
+          fi
