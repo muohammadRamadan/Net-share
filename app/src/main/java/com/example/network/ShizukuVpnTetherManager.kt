@@ -202,9 +202,15 @@ class ShizukuVpnTetherManager(
                 start()
             }
 
-            // 5. Register keep-alive NetworkRequest for TRANSPORT_TEST so Android never drops it
+            // 5. Register keep-alive NetworkRequest for TRANSPORT_TEST via Shizuku (UID 2000)
+            //    so Android ConnectivityService keeps the test network active & selectable.
             keepAliveStatus = "registering"
             registerTestNetworkKeepAlive()
+            // Brief wait for callback / capability propagation before checking state
+            try {
+                Thread.sleep(250L)
+            } catch (_: InterruptedException) {
+            }
 
             // 6. Verify Android actually registered ifaceName as a TRANSPORT_TEST network
             val testNetState = verifyTestNetworkRegistered(ifaceName)
@@ -471,35 +477,46 @@ class ShizukuVpnTetherManager(
             keepAliveBinder = token
 
             val allReqMethods = collectAllMethods(iConn.javaClass).filter { it.name == "requestNetwork" }
+            val reqTypeOrdinal = resolveNetworkRequestTypeOrdinal("REQUEST") ?: 3
+            val listenTypeOrdinal = resolveNetworkRequestTypeOrdinal("LISTEN") ?: 1
             var lastErr: Throwable? = null
             var result: Any? = null
-            var usedSig = ""
+            var usedLabel = ""
 
-            for (m in allReqMethods.sortedByDescending { it.parameterTypes.size }) {
+            outer@ for (m in allReqMethods.sortedByDescending { it.parameterTypes.size }) {
                 m.isAccessible = true
                 val p = m.parameterTypes
-                val args = buildRequestNetworkArgs(p, nc, messenger, token) ?: continue
-                try {
-                    result = m.invoke(iConn, *args)
-                    usedSig = "${p.size}p"
-                    break
-                } catch (t: Throwable) {
-                    lastErr = t.cause ?: t
+                val candidates = buildRequestNetworkArgCandidates(
+                    p = p,
+                    nc = nc,
+                    messenger = messenger,
+                    token = token,
+                    reqTypeOrdinal = reqTypeOrdinal,
+                    listenTypeOrdinal = listenTypeOrdinal,
+                )
+                for ((label, args) in candidates) {
+                    try {
+                        result = m.invoke(iConn, *args)
+                        usedLabel = "${p.size}p:$label"
+                        break@outer
+                    } catch (t: Throwable) {
+                        lastErr = t.cause ?: t
+                    }
                 }
             }
 
             if (result != null) {
                 shizukuKeepAliveRequest = result
-                keepAliveStatus = "shizuku:ok($usedSig)"
-                stats.log(LogCategory.SYSTEM, "تم تثبيت شبكة الاختبار عبر Shizuku ($usedSig)")
+                keepAliveStatus = "shizuku:ok($usedLabel)"
+                stats.log(LogCategory.SYSTEM, "تم تثبيت شبكة الاختبار عبر Shizuku ($usedLabel)")
             } else if (lastErr != null) {
-                keepAliveStatus = "shizukuErr:${lastErr.javaClass.simpleName}:${lastErr.message?.take(70)}"
+                keepAliveStatus = "shizukuErr:${lastErr.javaClass.simpleName}:${lastErr.message?.take(90)}"
                 stats.log(LogCategory.ERROR, "فشل keep-alive عبر Shizuku: ${lastErr.message}")
             } else {
                 val sigs = allReqMethods.joinToString("; ") { m ->
                     "${m.parameterTypes.joinToString(",") { it.simpleName }}"
                 }.ifBlank { "none" }
-                keepAliveStatus = "noMatch[$sigs]".take(100)
+                keepAliveStatus = "noMatch[$sigs]".take(120)
             }
         } catch (t: Throwable) {
             val e = t.cause ?: t
@@ -538,45 +555,76 @@ class ShizukuVpnTetherManager(
         }
     }
 
-    private fun buildRequestNetworkArgs(
+    private fun resolveNetworkRequestTypeOrdinal(name: String): Int? {
+        return try {
+            val typeClass = loadFrameworkClass("android.net.NetworkRequest\$Type")
+                ?: Class.forName("android.net.NetworkRequest\$Type")
+            val constants = typeClass.enumConstants ?: return null
+            constants.firstOrNull { (it as? Enum<*>)?.name == name }
+                ?.let { (it as Enum<*>).ordinal }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun buildRequestNetworkArgCandidates(
         p: Array<Class<*>>,
         nc: android.net.NetworkCapabilities,
         messenger: android.os.Messenger,
         token: IBinder,
-    ): Array<Any?>? {
+        reqTypeOrdinal: Int,
+        listenTypeOrdinal: Int,
+    ): List<Pair<String, Array<Any?>>> {
         val intT = Int::class.javaPrimitiveType
         val ncT = android.net.NetworkCapabilities::class.java
         val msgT = android.os.Messenger::class.java
         val ibT = IBinder::class.java
         val strT = String::class.java
-        return when {
-            // Android 12–17: (int uid, NetworkCapabilities, int reqId, Messenger, int timeoutMs, IBinder, int legacy, int callbackFlags, String callingPkg, String attributionTag)
+        val list = mutableListOf<Pair<String, Array<Any?>>>()
+        when {
+            // Android 17 (SDK 37): [int uid, NetworkCapabilities, int reqType, Messenger, int timeoutMs, IBinder, int legacyType, int callbackFlags, String callingPkg, String attributionTag, int flags]
+            p.size == 11 && p[0] == intT && p[1] == ncT && p[2] == intT && p[3] == msgT &&
+                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == intT && p[8] == strT && p[9] == strT && p[10] == intT -> {
+                list += "uid2000-req" to arrayOf(2000, nc, reqTypeOrdinal, messenger, 0, token, -1, 0, "com.android.shell", null, 0)
+                list += "uidAuto-req" to arrayOf(-1, nc, reqTypeOrdinal, messenger, 0, token, -1, 0, "com.android.shell", null, 0)
+                list += "req-uid2000" to arrayOf(reqTypeOrdinal, nc, 0, messenger, 0, token, -1, 0, "com.android.shell", null, 2000)
+                list += "uid2000-lis" to arrayOf(2000, nc, listenTypeOrdinal, messenger, 0, token, -1, 0, "com.android.shell", null, 0)
+            }
+            // Android 12–16: (int uid, NetworkCapabilities, int reqType, Messenger, int timeoutMs, IBinder, int legacy, int callbackFlags, String callingPkg, String attributionTag)
             p.size == 10 && p[0] == intT && p[1] == ncT && p[2] == intT && p[3] == msgT &&
-                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == intT && p[8] == strT && p[9] == strT ->
-                arrayOf(2000, nc, 0, messenger, 0, token, -1, 0, "com.android.shell", null)
-            // 9-arg: (int uid, NetworkCapabilities, int reqId, Messenger, int timeoutMs, IBinder, int legacy, int callbackFlags, String callingPkg)
+                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == intT && p[8] == strT && p[9] == strT -> {
+                list += "uid2000-req" to arrayOf(2000, nc, reqTypeOrdinal, messenger, 0, token, -1, 0, "com.android.shell", null)
+                list += "uidAuto-req" to arrayOf(-1, nc, reqTypeOrdinal, messenger, 0, token, -1, 0, "com.android.shell", null)
+            }
+            // 9-arg
             p.size == 9 && p[0] == intT && p[1] == ncT && p[2] == intT && p[3] == msgT &&
-                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == intT && p[8] == strT ->
-                arrayOf(2000, nc, 0, messenger, 0, token, -1, 0, "com.android.shell")
-            // 8-arg: (int uid, NetworkCapabilities, int reqId, Messenger, int timeoutMs, IBinder, int legacy, String callingPkg)
+                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == intT && p[8] == strT -> {
+                list += "uid2000-req" to arrayOf(2000, nc, reqTypeOrdinal, messenger, 0, token, -1, 0, "com.android.shell")
+            }
+            // 8-arg
             p.size == 8 && p[0] == intT && p[1] == ncT && p[2] == intT && p[3] == msgT &&
-                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == strT ->
-                arrayOf(2000, nc, 0, messenger, 0, token, -1, "com.android.shell")
-            // 7-arg: (int uid, NetworkCapabilities, int reqId, Messenger, int timeoutMs, IBinder, int legacy)
+                p[4] == intT && p[5] == ibT && p[6] == intT && p[7] == strT -> {
+                list += "uid2000-req" to arrayOf(2000, nc, reqTypeOrdinal, messenger, 0, token, -1, "com.android.shell")
+            }
+            // 7-arg with uid
             p.size == 7 && p[0] == intT && p[1] == ncT && p[2] == intT && p[3] == msgT &&
-                p[4] == intT && p[5] == ibT && p[6] == intT ->
-                arrayOf(2000, nc, 0, messenger, 0, token, -1)
-            // Android 11: (NetworkCapabilities, Messenger, int timeoutSec, IBinder, int legacy)
-            p.size == 5 && p[0] == ncT && p[1] == msgT && p[2] == intT && p[3] == ibT && p[4] == intT ->
-                arrayOf(nc, messenger, 0, token, -1)
-            // Android 12+ with callingPkg, no uid: (NetworkCapabilities, Messenger, int timeoutMs, IBinder, int legacy, String callingPkg)
-            p.size == 6 && p[0] == ncT && p[1] == msgT && p[2] == intT && p[3] == ibT && p[4] == intT && p[5] == strT ->
-                arrayOf(nc, messenger, 0, token, -1, "com.android.shell")
-            // Android 12+ with callingPkg + attributionTag
-            p.size == 7 && p[0] == ncT && p[1] == msgT && p[2] == intT && p[3] == ibT && p[4] == intT && p[5] == strT && p[6] == strT ->
-                arrayOf(nc, messenger, 0, token, -1, "com.android.shell", null)
-            else -> null
+                p[4] == intT && p[5] == ibT && p[6] == intT -> {
+                list += "uid2000-req" to arrayOf(2000, nc, reqTypeOrdinal, messenger, 0, token, -1)
+            }
+            // 7-arg without uid
+            p.size == 7 && p[0] == ncT && p[1] == msgT && p[2] == intT && p[3] == ibT && p[4] == intT && p[5] == strT && p[6] == strT -> {
+                list += "shell" to arrayOf(nc, messenger, 0, token, -1, "com.android.shell", null)
+            }
+            // 6-arg without uid
+            p.size == 6 && p[0] == ncT && p[1] == msgT && p[2] == intT && p[3] == ibT && p[4] == intT && p[5] == strT -> {
+                list += "shell" to arrayOf(nc, messenger, 0, token, -1, "com.android.shell")
+            }
+            // Android 11: 5-arg
+            p.size == 5 && p[0] == ncT && p[1] == msgT && p[2] == intT && p[3] == ibT && p[4] == intT -> {
+                list += "a11" to arrayOf(nc, messenger, 0, token, -1)
+            }
         }
+        return list
     }
 
     private fun unregisterTestNetworkKeepAlive() {
