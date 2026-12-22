@@ -79,19 +79,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk VPNBridge.apk
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            TITLE="جسر VPN ${TAG}"
-            EXTRA_FLAG=""
-          else
-            TAG="latest"
-            TITLE="جسر VPN (أحدث إصدار)"
-            EXTRA_FLAG="--latest"
-          fi
-          NOTES="تطبيق جسر VPN لمشاركة الإنترنت عبر VPN مع نقطة اتصال الهاتف بدون بروكسي (عبر Shizuku) — آخر تحديث من البناء #${{ github.run_number }}."
+          TAG="latest"
+          TITLE="جسر VPN — الإصدار الرسمي"
+          NOTES="تطبيق جسر VPN لمشاركة الإنترنت عبر VPN مع نقطة اتصال الهاتف بدون بروكسي (عبر Shizuku) — Dev: Mohammad Ramadan (+963997766978)."
+
+          # Remove any older releases so only this latest official release remains
+          OLD_TAGS=$(gh release list --limit 50 --json tagName --jq '.[].tagName' || true)
+          for OLD_TAG in $OLD_TAGS; do
+            if [ -n "$OLD_TAG" ]; then
+              echo "Deleting old release: $OLD_TAG"
+              gh release delete "$OLD_TAG" --yes --cleanup-tag || true
+            fi
+          done
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" VPNBridge.apk --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" $EXTRA_FLAG
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --latest
           else
-            gh release create "$TAG" VPNBridge.apk --title "$TITLE" --notes "$NOTES" $EXTRA_FLAG
+            gh release create "$TAG" VPNBridge.apk \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --latest
           fi
