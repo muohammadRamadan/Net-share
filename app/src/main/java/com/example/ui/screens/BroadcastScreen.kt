@@ -236,6 +236,27 @@ fun BroadcastScreen(
                 }
             }
 
+            // Show live Shizuku diagnostics right under the warning banner while broadcasting
+            item {
+                AnimatedVisibility(
+                    visible = config.mode == BridgeMode.SHIZUKU_HOTSPOT && runtime.shizukuTunnelRunning,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically(),
+                ) {
+                    ShizukuSetupCard(
+                        status = shizukuStatus,
+                        isActive = runtime.shizukuTunnelRunning,
+                        ifaceName = runtime.shizukuInterfaceName,
+                        statusNote = runtime.credentials.note,
+                        hasUpstreamWarning = !runtime.errorMessage.isNullOrBlank(),
+                        onCopyDiagnostics = { text -> onCopy("تشخيص Shizuku", text) },
+                        onGrantPermission = onRequestShizukuPermission,
+                        onOpenShizuku = onOpenShizuku,
+                        onOpenHotspotSettings = onOpenHotspotSettings,
+                    )
+                }
+            }
+
             // Permission Banner (only shown if missing and mode needs Wi-Fi Direct / Local Hotspot)
             item {
                 AnimatedVisibility(
@@ -371,12 +392,17 @@ fun BroadcastScreen(
 
                             if (runtime.shizukuTunnelRunning) {
                                 Spacer(modifier = Modifier.height(8.dp))
+                                val hasWarning = !runtime.errorMessage.isNullOrBlank()
                                 StatusPill(
-                                    label = stringResource(R.string.shizuku_no_proxy_badge),
-                                    dotColor = colorScheme.primary,
-                                    containerColor = colorScheme.primaryContainer,
-                                    contentColor = colorScheme.primary,
-                                    icon = Icons.Rounded.VerifiedUser,
+                                    label = if (hasWarning) {
+                                        "لم يُؤكَّد تحويل نقطة الاتصال — راجع التشخيص"
+                                    } else {
+                                        stringResource(R.string.shizuku_no_proxy_badge)
+                                    },
+                                    dotColor = if (hasWarning) colorScheme.tertiary else colorScheme.primary,
+                                    containerColor = if (hasWarning) colorScheme.tertiaryContainer else colorScheme.primaryContainer,
+                                    contentColor = if (hasWarning) colorScheme.tertiary else colorScheme.primary,
+                                    icon = if (hasWarning) Icons.Rounded.WarningAmber else Icons.Rounded.VerifiedUser,
                                 )
                             }
 
@@ -456,10 +482,10 @@ fun BroadcastScreen(
                 }
             }
 
-            // Shizuku Live Setup Card (visible when SHIZUKU_HOTSPOT is selected)
+            // Shizuku Live Setup Card (visible below mode selector before broadcast starts)
             item {
                 AnimatedVisibility(
-                    visible = config.mode == BridgeMode.SHIZUKU_HOTSPOT,
+                    visible = config.mode == BridgeMode.SHIZUKU_HOTSPOT && !runtime.shizukuTunnelRunning,
                     enter = fadeIn() + expandVertically(),
                     exit = fadeOut() + shrinkVertically(),
                 ) {
@@ -468,6 +494,8 @@ fun BroadcastScreen(
                         isActive = runtime.shizukuTunnelRunning,
                         ifaceName = runtime.shizukuInterfaceName,
                         statusNote = runtime.credentials.note,
+                        hasUpstreamWarning = false,
+                        onCopyDiagnostics = { text -> onCopy("تشخيص Shizuku", text) },
                         onGrantPermission = onRequestShizukuPermission,
                         onOpenShizuku = onOpenShizuku,
                         onOpenHotspotSettings = onOpenHotspotSettings,
@@ -560,7 +588,7 @@ fun BroadcastScreen(
                             }
                         }
 
-                        if (!runtime.credentials.note.isNullOrBlank()) {
+                        if (!runtime.credentials.note.isNullOrBlank() && !runtime.shizukuTunnelRunning) {
                             Text(
                                 text = runtime.credentials.note,
                                 style = MaterialTheme.typography.bodySmall,
@@ -1051,6 +1079,8 @@ private fun ShizukuSetupCard(
     isActive: Boolean,
     ifaceName: String?,
     statusNote: String?,
+    hasUpstreamWarning: Boolean,
+    onCopyDiagnostics: (String) -> Unit,
     onGrantPermission: () -> Unit,
     onOpenShizuku: () -> Unit,
     onOpenHotspotSettings: () -> Unit,
@@ -1061,6 +1091,7 @@ private fun ShizukuSetupCard(
         !status.isInstalled -> stringResource(R.string.shizuku_status_missing) to colorScheme.error
         !status.isRunning -> stringResource(R.string.shizuku_status_stopped) to colorScheme.tertiary
         !status.hasPermission -> stringResource(R.string.shizuku_status_no_perm) to colorScheme.tertiary
+        hasUpstreamWarning -> "المنبع يحتاج مراجعة" to colorScheme.tertiary
         else -> stringResource(R.string.shizuku_status_ready) to colorScheme.primary
     }
 
@@ -1079,37 +1110,73 @@ private fun ShizukuSetupCard(
                 icon = Icons.Rounded.VerifiedUser,
                 trailing = {
                     StatusPill(
-                        label = if (isActive) "نشط" else if (status.isReady) "جاهز" else "غير جاهز",
-                        dotColor = if (isActive || status.isReady) colorScheme.primary else statusColor,
+                        label = when {
+                            isActive && hasUpstreamWarning -> "تحذير"
+                            isActive -> "نشط"
+                            status.isReady -> "جاهز"
+                            else -> "غير جاهز"
+                        },
+                        dotColor = if (isActive && !hasUpstreamWarning) colorScheme.primary else statusColor,
                         containerColor = colorScheme.surfaceContainer,
-                        contentColor = if (isActive || status.isReady) colorScheme.primary else statusColor,
+                        contentColor = if (isActive && !hasUpstreamWarning) colorScheme.primary else statusColor,
                     )
                 },
             )
 
-            Text(
-                text = if (isActive && !statusNote.isNullOrBlank()) {
-                    statusNote
-                } else if (isActive && !ifaceName.isNullOrBlank()) {
-                    "النفق الشفاف نشط عبر ($ifaceName)."
-                } else {
-                    statusText
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (isActive) colorScheme.onSurface else colorScheme.onSurfaceVariant,
-            )
+            if (isActive && !statusNote.isNullOrBlank()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(colorScheme.surfaceContainer)
+                        .padding(12.dp),
+                ) {
+                    LtrText(
+                        text = statusNote,
+                        style = MonoValueSmall,
+                        color = colorScheme.onSurface,
+                    )
+                    TextButton(
+                        onClick = { onCopyDiagnostics(statusNote) },
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .testTag("copy_shizuku_diag_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("نسخ التشخيص")
+                    }
+                }
+            } else {
+                Text(
+                    text = if (isActive && !ifaceName.isNullOrBlank()) {
+                        "النفق الشفاف نشط عبر ($ifaceName)."
+                    } else {
+                        statusText
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isActive) colorScheme.onSurface else colorScheme.onSurfaceVariant,
+                )
+            }
 
-            Column(
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.small)
-                    .background(colorScheme.surfaceContainer)
-                    .padding(12.dp),
-            ) {
-                Text("1. شغّل VPN وافتح Shizuku عبر تصحيح الأخطاء اللاسلكي.", style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurface)
-                Text("2. اضغط تشغيل البث أولاً (لينشئ النفق ويحوّل مسار النظام).", style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurface)
-                Text("3. أعد تشغيل نقطة الاتصال إن لم تُعَد تلقائياً، ثم اتصل من الهاتف الثاني بدون بروكسي.", style = MaterialTheme.typography.bodySmall, color = colorScheme.primary)
+            if (!isActive) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(colorScheme.surfaceContainer)
+                        .padding(12.dp),
+                ) {
+                    Text("1. شغّل VPN وافتح Shizuku عبر تصحيح الأخطاء اللاسلكي.", style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurface)
+                    Text("2. اضغط تشغيل البث أولاً (لينشئ النفق ويحوّل مسار النظام).", style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurface)
+                    Text("3. أعد تشغيل نقطة الاتصال إن لم تُعَد تلقائياً، ثم اتصل من الهاتف الثاني بدون بروكسي.", style = MaterialTheme.typography.bodySmall, color = colorScheme.primary)
+                }
             }
 
             Row(

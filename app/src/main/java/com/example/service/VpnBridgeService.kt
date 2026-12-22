@@ -323,13 +323,41 @@ class VpnBridgeService : Service() {
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch {
             var tick = 0
-            var cachedUpstream = ""
+            var cachedDiag = shizukuBaseNote.orEmpty()
             while (isActive && isBroadcasting) {
                 val info = vpnMonitor.refresh()
                 val snapshot = stats.sampleAndSnapshot()
                 val tunStats = if (isShizukuSession) shizukuTether?.getTunnelStats() else null
+                val txRxLine = tunStats?.let {
+                    "حركة النفق: ↑ ${com.example.network.ByteFormat.formatBytes(it.first)} / ↓ ${com.example.network.ByteFormat.formatBytes(it.second)}"
+                }
+                var updatedWarning: String? = null
+                var shouldUpdateWarning = false
                 if (isShizukuSession && tick % 5 == 0) {
-                    cachedUpstream = shizukuTether?.queryTetherUpstream().orEmpty()
+                    val liveDiag = shizukuTether?.queryLiveDiagnosticSnapshot(txRxLine).orEmpty()
+                    if (liveDiag.isNotBlank()) {
+                        cachedDiag = liveDiag
+                    }
+                    val iface = shizukuTether?.interfaceName
+                    if (!iface.isNullOrBlank()) {
+                        val upstreamLine = liveDiag.lineSequence()
+                            .map { it.trim() }
+                            .firstOrNull {
+                                it.contains("Current upstream", ignoreCase = true) ||
+                                    it.contains("upstream interface", ignoreCase = true)
+                            }
+                            .orEmpty()
+                        if (upstreamLine.isNotBlank()) {
+                            shouldUpdateWarning = true
+                            updatedWarning = when {
+                                upstreamLine.contains(iface, ignoreCase = true) -> null
+                                upstreamLine.contains(": []") ->
+                                    "نقطة الاتصال ما زالت بدون منبع ($upstreamLine). راجع بطاقة التشخيص بالأسفل."
+                                else ->
+                                    "المنبع الفعلي لنقطة الاتصال هو ($upstreamLine) وليس ($iface) — الجهاز الثاني يخرج عبر الشبكة الأساسية."
+                            }
+                        }
+                    }
                 }
                 tick++
                 BridgeStateHolder.update { current ->
@@ -337,23 +365,20 @@ class VpnBridgeService : Service() {
                         ?.takeIf { it.isNotBlank() && it != "0.0.0.0" }
                         ?: info.localShareIp
                         ?: current.credentials.hostIp
-                    val updatedNote = if (isShizukuSession && shizukuBaseNote != null) {
-                        buildString {
-                            append(shizukuBaseNote)
-                            if (cachedUpstream.isNotBlank() && !shizukuBaseNote!!.contains(cachedUpstream)) {
-                                append("\nالمنبع الفعلي: $cachedUpstream")
-                            }
-                            if (tunStats != null) {
-                                append(
-                                    "\nحركة النفق: ↑ ${com.example.network.ByteFormat.formatBytes(tunStats.first)} / ↓ ${com.example.network.ByteFormat.formatBytes(tunStats.second)}"
-                                )
-                            }
+                    val updatedNote = if (isShizukuSession && cachedDiag.isNotBlank()) {
+                        if (txRxLine != null && !cachedDiag.contains("حركة النفق:")) {
+                            "$cachedDiag\n$txRxLine"
+                        } else if (txRxLine != null) {
+                            cachedDiag.replace(Regex("حركة النفق:.*$"), txRxLine)
+                        } else {
+                            cachedDiag
                         }
                     } else {
                         current.credentials.note
                     }
                     current.copy(
                         vpnInfo = info,
+                        errorMessage = if (shouldUpdateWarning) updatedWarning else current.errorMessage,
                         credentials = current.credentials.copy(hostIp = resolvedHost, note = updatedNote),
                         telemetry = snapshot,
                     )

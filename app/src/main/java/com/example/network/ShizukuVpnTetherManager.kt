@@ -55,6 +55,10 @@ class ShizukuVpnTetherManager(
     private var preferTestNetworksSet = false
     private var apexClassLoader: ClassLoader? = null
     private var testNetworkKeepAliveCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var keepAliveStatus: String = "pending"
+    private var lastPreferDetail: String = ""
+    private var lastRestartDetail: String = ""
+    private var lastTestNetState: String = ""
     private var baseIfaceNote: String? = null
 
     val isRunning: Boolean
@@ -194,54 +198,76 @@ class ShizukuVpnTetherManager(
             }
 
             // 5. Register keep-alive NetworkRequest for TRANSPORT_TEST so Android never drops it
+            keepAliveStatus = "registering"
             registerTestNetworkKeepAlive()
 
             // 6. Verify Android actually registered ifaceName as a TRANSPORT_TEST network
             val testNetState = verifyTestNetworkRegistered(ifaceName)
-            stats.log(LogCategory.SYSTEM, "حالة شبكة الاختبار: $testNetState")
+            lastTestNetState = testNetState
+            stats.log(LogCategory.SYSTEM, "حالة شبكة الاختبار: $testNetState | keepAlive=$keepAliveStatus")
 
             // 7. Prefer test networks for Android's native Mobile Hotspot (SoftAP) and verify result code
             val (tetheringEnabled, tetherDetail) = setPreferTestNetworks(true)
+            lastPreferDetail = tetherDetail
             val warningMsg: String?
             val statusNote: String
             if (!tetheringEnabled) {
                 warningMsg = "تم إنشاء نفق $ifaceName، لكن رفض النظام تحويل نقطة الاتصال ($tetherDetail) — لذلك سيخرج الهاتف الثاني بالـ IP الأساسي بدون VPN."
-                statusNote = "النفق: $ifaceName ($testNetState)\nتحويل المسار: فشل ($tetherDetail)"
+                statusNote = buildDiagnosticReport(
+                    ifaceName = ifaceName,
+                    testNetState = testNetState,
+                    tetherDetail = tetherDetail,
+                    restartDetail = "لم يُنفّذ",
+                    upstreamInfo = queryTetherUpstream(),
+                )
                 stats.log(LogCategory.ERROR, warningMsg)
             } else {
                 // 8. Automatically restart Wi-Fi Hotspot so UpstreamNetworkMonitor re-elects testtun!
                 val (restarted, restartDetail) = restartWifiHotspotViaShizuku()
+                lastRestartDetail = restartDetail
+
+                // Poll up to ~5s for Android SoftAP to finish electing an upstream (instead of failing at [] after 1.2s)
+                var upstreamInfo = ""
                 if (restarted) {
-                    try {
-                        Thread.sleep(1_200L)
-                    } catch (_: InterruptedException) {
+                    repeat(6) { attempt ->
+                        try {
+                            Thread.sleep(if (attempt == 0) 1_000L else 700L)
+                        } catch (_: InterruptedException) {
+                        }
+                        upstreamInfo = queryTetherUpstream()
+                        val hasConcreteUpstream = upstreamInfo.isNotBlank() &&
+                            !upstreamInfo.contains(": []") &&
+                            !upstreamInfo.contains("=null") &&
+                            (upstreamInfo.contains("Current upstream", ignoreCase = true) ||
+                                upstreamInfo.contains("upstream", ignoreCase = true))
+                        if (upstreamInfo.contains(ifaceName, ignoreCase = true) || hasConcreteUpstream) {
+                            return@repeat
+                        }
                     }
+                } else {
+                    upstreamInfo = queryTetherUpstream()
                 }
-                val upstreamInfo = queryTetherUpstream()
+
                 val upstreamMatchesTun = upstreamInfo.contains(ifaceName, ignoreCase = true)
                 warningMsg = when {
                     !restarted ->
                         "تم تفعيل تحويل المسار ($tetherDetail)، لكن لم نتمكن من إعادة تشغيل نقطة الاتصال تلقائياً ($restartDetail) — أطفئ نقطة الاتصال ثم أعد تشغيلها يدوياً."
-                    upstreamInfo.isNotBlank() && !upstreamMatchesTun ->
-                        "المنبع الفعلي لنقطة الاتصال ما زال غير النفق ($upstreamInfo). قد يمنع نظام الجهاز تمرير نقطة الاتصال عبر شبكة اختبار."
+                    upstreamInfo.isBlank() || upstreamInfo.contains(": []") ->
+                        "نقطة الاتصال قيد اختيار المنبع حالياً — انتظر ثوانٍ ثم راجع بطاقة التشخيص بالأسفل (إذا بقي المنبع فارغاً أو wlan0 فإن نظام الجهاز يمنع تمرير نقطة الاتصال عبر النفق)."
+                    !upstreamMatchesTun ->
+                        "المنبع الفعلي لنقطة الاتصال هو ($upstreamInfo) وليس ($ifaceName) — لذلك ما زال الجهاز الثاني يخرج عبر الشبكة الأساسية."
                     else -> null
                 }
-                statusNote = buildString {
-                    appendLine("النفق: $ifaceName ($testNetState)")
-                    appendLine("تحويل المسار: $tetherDetail")
-                    appendLine(
-                        if (restarted) "نقطة الاتصال: أُعيد تشغيلها ($restartDetail)"
-                        else "نقطة الاتصال: أعد تشغيلها يدوياً ($restartDetail)"
-                    )
-                    if (upstreamInfo.isNotBlank()) {
-                        append("المنبع الفعلي: $upstreamInfo")
-                    } else {
-                        append("المنبع الفعلي: غير متاح")
-                    }
-                }
+                statusNote = buildDiagnosticReport(
+                    ifaceName = ifaceName,
+                    testNetState = testNetState,
+                    tetherDetail = tetherDetail,
+                    restartDetail = if (restarted) "أُعيدت ($restartDetail)" else "يدوي ($restartDetail)",
+                    upstreamInfo = upstreamInfo,
+                )
                 stats.log(
-                    if (restarted) LogCategory.SYSTEM else LogCategory.ERROR,
-                    "تشخيص نقطة الاتصال — $tetherDetail | $restartDetail | upstream=$upstreamInfo",
+                    if (upstreamMatchesTun) LogCategory.SYSTEM else LogCategory.ERROR,
+                    "تشخيص نقطة الاتصال — $tetherDetail | $restartDetail | keepAlive=$keepAliveStatus | $upstreamInfo",
                 )
             }
             baseIfaceNote = statusNote
@@ -288,23 +314,86 @@ class ShizukuVpnTetherManager(
      */
     fun queryTetherUpstream(): String {
         val output = runShizukuShell("dumpsys tethering") ?: return ""
-        var upstreamLine = ""
-        var preferLine = ""
+        val lines = mutableListOf<String>()
         for (raw in output.lineSequence()) {
             val line = raw.trim()
-            if (upstreamLine.isEmpty() &&
-                (line.contains("Current upstream", ignoreCase = true) ||
-                    line.contains("upstream interface", ignoreCase = true) ||
-                    line.contains("mCurrentUpstreamIfaceSet", ignoreCase = true))
+            if (line.isEmpty()) continue
+            val lower = line.lowercase()
+            if (lower.contains("current upstream") ||
+                lower.contains("upstream interface") ||
+                lower.contains("mcurrentupstreamifaceset") ||
+                lower.contains("prefertest") ||
+                lower.contains("mprefertest") ||
+                lower.contains("upstreamwanted") ||
+                lower.contains("tethered:") ||
+                lower.contains("swlan") ||
+                lower.contains("ap0")
             ) {
-                upstreamLine = line.take(90)
-            }
-            if (preferLine.isEmpty() && line.contains("PreferTest", ignoreCase = true)) {
-                preferLine = line.take(60)
+                lines.add(line.take(100))
+                if (lines.size >= 5) break
             }
         }
-        return listOf(upstreamLine, preferLine).filter { it.isNotBlank() }.joinToString(" | ")
+        return lines.joinToString("\n")
     }
+
+    /**
+     * Builds a compact, copyable diagnostic report combining Shizuku API results,
+     * ConnectivityService state for testtun, and tethering upstream election lines.
+     */
+    fun queryLiveDiagnosticSnapshot(txRxLine: String? = null): String {
+        val iface = activeInterfaceName ?: return baseIfaceNote.orEmpty()
+        val upstream = queryTetherUpstream()
+        val connTest = runShizukuShell(
+            "dumpsys connectivity | grep -i -E '$iface|TRANSPORT_TEST|PreferTest' | head -n 5"
+        ).orEmpty().trim()
+        val ipInfo = runShizukuShell(
+            "ip addr show $iface 2>/dev/null | head -n 4; ip route show table all 2>/dev/null | grep -E '$iface|swlan|ap0' | head -n 5"
+        ).orEmpty().trim()
+
+        return buildDiagnosticReport(
+            ifaceName = iface,
+            testNetState = lastTestNetState.ifBlank { verifyTestNetworkRegistered(iface) },
+            tetherDetail = lastPreferDetail.ifBlank { "?" },
+            restartDetail = lastRestartDetail.ifBlank { "?" },
+            upstreamInfo = upstream,
+            connExtra = connTest,
+            ipExtra = ipInfo,
+            txRxLine = txRxLine,
+        )
+    }
+
+    private fun buildDiagnosticReport(
+        ifaceName: String,
+        testNetState: String,
+        tetherDetail: String,
+        restartDetail: String,
+        upstreamInfo: String,
+        connExtra: String = "",
+        ipExtra: String = "",
+        txRxLine: String? = null,
+    ): String = buildString {
+        appendLine("SDK=${Build.VERSION.SDK_INT} (${Build.MANUFACTURER} ${Build.MODEL})")
+        appendLine("النفق: $ifaceName | $testNetState | keepAlive=$keepAliveStatus")
+        appendLine("تحويل المسار (setPreferTestNetworks): $tetherDetail")
+        appendLine("نقطة الاتصال: $restartDetail")
+        if (upstreamInfo.isNotBlank()) {
+            appendLine("dumpsys tethering:")
+            upstreamInfo.lines().forEach { appendLine("  $it") }
+        } else {
+            appendLine("dumpsys tethering: فارغ")
+        }
+        if (connExtra.isNotBlank()) {
+            appendLine("connectivity:")
+            connExtra.lines().take(5).forEach { appendLine("  ${it.trim().take(120)}") }
+        }
+        if (ipExtra.isNotBlank()) {
+            appendLine("ip/route:")
+            ipExtra.lines().take(6).forEach { appendLine("  ${it.trim().take(120)}") }
+        }
+        if (!txRxLine.isNullOrBlank()) {
+            append(txRxLine)
+        }
+    }.trimEnd()
 
     private fun runShizukuShell(command: String): String? {
         return try {
@@ -325,11 +414,20 @@ class ShizukuVpnTetherManager(
     }
 
     private fun registerTestNetworkKeepAlive() {
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: run {
+            keepAliveStatus = "noCM"
+            return
+        }
         unregisterTestNetworkKeepAlive()
         val cb = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
-                stats.log(LogCategory.SYSTEM, "تم تثبيت شبكة الاختبار (keep-alive)")
+                keepAliveStatus = "onAvailable($network)"
+                stats.log(LogCategory.SYSTEM, "تم تثبيت شبكة الاختبار (keep-alive: $network)")
+            }
+
+            override fun onLost(network: android.net.Network) {
+                keepAliveStatus = "onLost($network)"
+                stats.log(LogCategory.ERROR, "فُقدت شبكة الاختبار ($network)")
             }
         }
         try {
@@ -343,7 +441,9 @@ class ShizukuVpnTetherManager(
             builder.addTransportType(7) // NetworkCapabilities.TRANSPORT_TEST
             cm.requestNetwork(builder.build(), cb)
             testNetworkKeepAliveCallback = cb
+            keepAliveStatus = "requested"
         } catch (t: Throwable) {
+            keepAliveStatus = "err:${t.javaClass.simpleName}:${t.message?.take(60)}"
             stats.log(LogCategory.ERROR, "تنبيه keep-alive: ${t.message}")
         }
     }
